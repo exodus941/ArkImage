@@ -184,18 +184,23 @@ fn run(on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let new = new_path(&exe);
-    let mut bytes = Vec::with_capacity(size as usize);
-    a.get(url).call().map_err(|e| format!("Download failed: {e}"))?.into_reader().take(256 << 20).read_to_end(&mut bytes).map_err(|e| format!("Download failed: {e}"))?;
-    if size != 0 && bytes.len() as u64 != size {
-        return Err(format!("Download incomplete: {} of {size} bytes.", bytes.len()));
-    }
-    if let Some(want) = digest {
-        use sha2::{Digest, Sha256};
-        let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-        if got != want {
-            return Err("Download corrupt: checksum mismatch.".into());
+    // a patch from exactly this exe when the release has one; else the whole exe
+    let bytes = match try_patch(&a, &rel, current, size as usize, digest.as_deref(), &exe) {
+        Some(b) => b,
+        None => {
+            let mut bytes = Vec::with_capacity(size as usize);
+            a.get(url).call().map_err(|e| format!("Download failed: {e}"))?.into_reader().take(256 << 20).read_to_end(&mut bytes).map_err(|e| format!("Download failed: {e}"))?;
+            if size != 0 && bytes.len() as u64 != size {
+                return Err(format!("Download incomplete: {} of {size} bytes.", bytes.len()));
+            }
+            if let Some(want) = &digest {
+                if crate::delta::sha256(&bytes) != *want {
+                    return Err("Download corrupt: checksum mismatch.".into());
+                }
+            }
+            bytes
         }
-    }
+    };
     if bytes.len() < 2 || &bytes[..2] != b"MZ" {
         return Err("Download is not a Windows program.".into());
     }
@@ -221,6 +226,46 @@ fn run(on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
 }
 
 /// Start the (new) exe to reopen this session once this process has ended.
+/// The delta path: the release's `patches.json` lists, per old version, the patch asset
+/// and the SHA-256 of the exact exe it starts from. Used only when the running exe is
+/// that file and the result matches the full exe's SHA-256; any failure returns None and
+/// the whole exe downloads instead. Traced either way.
+#[cfg(not(target_os = "macos"))]
+fn try_patch(a: &ureq::Agent, rel: &serde_json::Value, current: &str, len: usize, digest: Option<&str>, exe: &Path) -> Option<Vec<u8>> {
+    match patched(a, rel, current, len, digest, exe) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            crate::trace(&format!("update: no patch ({e}): full download"));
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn patched(a: &ureq::Agent, rel: &serde_json::Value, current: &str, len: usize, digest: Option<&str>, exe: &Path) -> Result<Vec<u8>, String> {
+    let assets = rel["assets"].as_array().ok_or("no assets")?;
+    let link = |name: &str| assets.iter().find(|x| x["name"].as_str() == Some(name)).and_then(|x| x["browser_download_url"].as_str()).map(String::from);
+    let want = digest.ok_or("the release lists no checksum")?;
+    let url = link("patches.json").ok_or("the release has no patches.json")?;
+    let text = a.get(&url).call().map_err(|e| format!("patches.json: {e}"))?.into_string().map_err(|e| format!("patches.json: {e}"))?;
+    let manifest: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("patches.json: {e}"))?;
+    let entry = manifest.as_array().ok_or("patches.json is not a list")?.iter().find(|e| e["from"].as_str() == Some(current)).ok_or_else(|| format!("no patch from {current}"))?;
+    let (name, from_sha) = (entry["asset"].as_str().ok_or("no asset name")?, entry["from_sha256"].as_str().ok_or("no from_sha256")?);
+    let old = std::fs::read(exe).map_err(|e| format!("read own exe: {e}"))?;
+    if crate::delta::sha256(&old) != from_sha {
+        return Err("this exe is not the released file the patch starts from".into());
+    }
+    let mut patch = Vec::new();
+    let url = link(name).ok_or("the patch is not on the release")?;
+    a.get(&url).call().map_err(|e| format!("patch: {e}"))?.into_reader().take(64 << 20).read_to_end(&mut patch).map_err(|e| format!("patch: {e}"))?;
+    let b = crate::delta::apply(&old, &patch, len)?;
+    if crate::delta::sha256(&b) != want {
+        return Err("the patched exe does not match the release".into());
+    }
+    crate::trace(&format!("update: patched {current} with {} bytes", patch.len()));
+    Ok(b)
+}
+
 pub fn restart() {
     // macOS: relaunch the bundle through Launch Services, which reads the new Info.plist
     #[cfg(target_os = "macos")]

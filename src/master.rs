@@ -457,6 +457,7 @@ impl ApplicationHandler<UserEvent> for Master {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         #[cfg(windows)]
         crate::stackdump::beat();
+        crate::install::OPEN_WINDOWS.store(self.windows.len().max(1), std::sync::atomic::Ordering::Relaxed);
         // Test hook: ARKIMAGE_TEST_STALL stops the main thread once for 5 s (the watchdog's check)
         static STALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if std::env::var_os("ARKIMAGE_TEST_STALL").is_some() && self.started && !STALLED.swap(true, std::sync::atomic::Ordering::Relaxed) {

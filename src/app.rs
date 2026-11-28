@@ -3776,7 +3776,7 @@ impl App {
                 I("reload".into(), "Reload Settings File".into(), "Shift+F5", true),
                 I("help".into(), "Hotkeys".into(), "F1", true),
                 I("closedup".into(), "Close Duplicates".into(), "", true),
-                I("closeall".into(), "Close All Instances".into(), "", true),
+                I("closeall".into(), crate::install::close_all_label(crate::install::OPEN_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)), "", true),
                 I("exit".into(), "Exit".into(), "X", true),
             ],
         }
@@ -4700,7 +4700,7 @@ impl App {
             "config" => self.open_settings(el, 0),
             "exit" => self.exit(el),
             "closeall" => {
-                self.modal = Some(crate::install::Card::CloseAll);
+                self.modal = Some(crate::install::Card::CloseAll(crate::install::OPEN_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)));
                 self.modal_hover = None;
                 self.request_redraw();
             }

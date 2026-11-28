@@ -1,6 +1,6 @@
 [package]
 name = "arkimage"
-version = "1.3.3"
+version = "1.3.4"
 edition = "2021"
 description = "Fast, lightweight, multi-instance image viewer"
 license = "MIT"
@@ -30,6 +30,8 @@ ureq = "2"
 # preserve_order: lottie::flat_layers puts "ddd" ahead of a layer's other keys
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+# delta updates: a release patch is zstd with the old exe as prefix
+zstd = "0.13"
 pollster = "0.4"
 png = "0.18"
 mozjpeg = "0.10"
