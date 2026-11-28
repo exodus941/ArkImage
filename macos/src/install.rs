@@ -300,7 +300,15 @@ pub enum Card {
     UpToDate,
     UpdateFailed(String),
     /// Close All Instances: confirm before every window closes.
-    CloseAll,
+    CloseAll(usize),
+}
+
+/// Open windows, kept by the master each tick; the Close All label names the count.
+pub static OPEN_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// "Close All 3 Instances"; one window reads "Close 1 Instance".
+pub fn close_all_label(n: usize) -> String {
+    if n == 1 { "Close 1 Instance".into() } else { format!("Close All {n} Instances") }
 }
 
 /// Set by the Close All Instances card; the master closes every window on its next tick.
@@ -338,9 +346,9 @@ impl Card {
                 vec!["Close"],
             ),
             Card::UpdateFailed(e) => ("Update check failed".into(), vec![e.clone()], vec!["Close"]),
-            Card::CloseAll => (
-                "Close All Instances".into(),
-                vec!["Every ArkImage window closes now.".into()],
+            Card::CloseAll(n) => (
+                close_all_label(*n),
+                vec![if *n == 1 { "The ArkImage window closes now.".into() } else { format!("All {n} ArkImage windows close now.") }],
                 vec!["Close All", "Cancel"],
             ),
         }
@@ -353,7 +361,7 @@ impl Card {
                 Ok(_) => Card::Installed,
                 Err(e) => Card::Failed(e),
             }),
-            (Card::CloseAll, 0) => {
+            (Card::CloseAll(_), 0) => {
                 CLOSE_ALL.store(true, std::sync::atomic::Ordering::SeqCst);
                 None
             }

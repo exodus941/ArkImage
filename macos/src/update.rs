@@ -159,10 +159,14 @@ fn run(on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
     }
     let current = env!("CARGO_PKG_VERSION");
     let a = agent();
-    let body = a.get(&api_url()).set("Accept", "application/vnd.github+json").call().map_err(|e| {
+    // Test hook: ARKIMAGE_TEST_RELEASES=<file> stands in for GitHub's release list; its
+    // download links may be file:// paths (macOS)
+    let body = if let Some(p) = std::env::var_os("ARKIMAGE_TEST_RELEASES") {
+        std::fs::read_to_string(p).map_err(|e| format!("test releases: {e}"))?
+    } else { a.get(&api_url()).set("Accept", "application/vnd.github+json").call().map_err(|e| {
         crate::trace(&format!("update: {e}"));
         reach_error(&e)
-    })?.into_string().map_err(|e| e.to_string())?;
+    })?.into_string().map_err(|e| e.to_string())? };
     let list: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("Unexpected reply from GitHub: {e}"))?;
     // the newest release with this platform's file; none yet: nothing newer for us
     let Some(rel) = pick_release(&list, platform_asset()) else {
@@ -336,14 +340,92 @@ mod mac {
         }
     }
 
+    /// The patch list on a release: per old version, the patch, the SHA-256 of the program
+    /// file it starts from, and the SHA-256 and size of what it makes.
+    pub const MANIFEST: &str = "patches-macos.json";
+
+    /// A download link's bytes; a file:// link (test hook) reads the file.
+    fn fetch(a: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+        if let Some(p) = url.strip_prefix("file://") {
+            return std::fs::read(p).map_err(|e| e.to_string());
+        }
+        let mut b = Vec::new();
+        a.get(url).call().map_err(|e| e.to_string())?.into_reader().take(256 << 20).read_to_end(&mut b).map_err(|e| e.to_string())?;
+        Ok(b)
+    }
+
+    /// The delta path. The patch makes the new ArkImage.app as an uncompressed `ditto`
+    /// archive, zstd with this app's own program file as prefix, so it stores only the
+    /// changes (the program is 14 MB of the 14.7 MB bundle). The new Info.plist, icon and
+    /// signature come with it. Used only when the program file is the released one and
+    /// the result matches the listed SHA-256; any failure falls back to the full zip.
+    fn patched_app(a: &ureq::Agent, rel: &serde_json::Value, app: &Path, work: &Path) -> Result<PathBuf, String> {
+        let assets = rel["assets"].as_array().ok_or("no assets")?;
+        let link = |name: &str| assets.iter().find(|x| x["name"].as_str() == Some(name)).and_then(|x| x["browser_download_url"].as_str()).map(String::from);
+        let current = env!("CARGO_PKG_VERSION");
+        let text = fetch(a, &link(MANIFEST).ok_or("the release has no patch list")?).map_err(|e| format!("{MANIFEST}: {e}"))?;
+        let list: serde_json::Value = serde_json::from_slice(&text).map_err(|e| format!("{MANIFEST}: {e}"))?;
+        let e = list.as_array().ok_or("the patch list is not a list")?.iter().find(|e| e["from"].as_str() == Some(current)).ok_or_else(|| format!("no patch from {current}"))?;
+        let field = |k: &str| e[k].as_str().ok_or_else(|| format!("the patch entry has no {k}"));
+        let (name, from_sha, to_sha) = (field("asset")?, field("from_sha256")?, field("to_sha256")?);
+        let len = e["to_len"].as_u64().ok_or("the patch entry has no to_len")? as usize;
+        let old = std::fs::read(app.join("Contents/MacOS/ArkImage")).map_err(|e| format!("read own program: {e}"))?;
+        if crate::delta::sha256(&old) != from_sha {
+            return Err("this program is not the released file the patch starts from".into());
+        }
+        let patch = fetch(a, &link(name).ok_or("the patch is not on the release")?).map_err(|e| format!("patch: {e}"))?;
+        let payload = crate::delta::apply(&old, &patch, len)?;
+        if crate::delta::sha256(&payload) != to_sha {
+            return Err("the patched app does not match the release".into());
+        }
+        let arch = work.join("ArkImage.cpio");
+        std::fs::write(&arch, &payload).map_err(|e| format!("write: {e}"))?;
+        let ok = std::process::Command::new("/usr/bin/ditto").arg("-x").arg(&arch).arg(work).status().is_ok_and(|s| s.success());
+        let _ = std::fs::remove_file(&arch);
+        let new = work.join("ArkImage.app");
+        if !ok || !new.join("Contents/MacOS/ArkImage").exists() {
+            return Err("the patched archive did not hold ArkImage.app".into());
+        }
+        crate::trace(&format!("update: patched {current} with {} bytes", patch.len()));
+        Ok(new)
+    }
+
     pub fn install(a: &ureq::Agent, rel: &serde_json::Value, tag: &str) -> Result<Outcome, String> {
         let app = bundle().ok_or("Updates install only into ArkImage.app.")?;
+        let work = side(&app, ".ArkImage-update").ok_or("No folder for the update.")?;
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).map_err(|e| format!("Can't write next to the app ({}): {e}", work.display()))?;
+        let new = match patched_app(a, rel, &app, &work) {
+            Ok(n) => n,
+            Err(e) => {
+                crate::trace(&format!("update: no patch ({e}): full download"));
+                let _ = std::fs::remove_dir_all(&work);
+                std::fs::create_dir_all(&work).map_err(|e| format!("Can't write next to the app ({}): {e}", work.display()))?;
+                full_app(a, rel, &work)?
+            }
+        };
+        let old = side(&app, ".ArkImage.app.old").ok_or("No folder for the update.")?;
+        let _ = std::fs::remove_dir_all(&old);
+        std::fs::rename(&app, &old).map_err(|e| format!("Can't replace the app: {e}"))?;
+        if let Err(e) = std::fs::rename(&new, &app) {
+            let _ = std::fs::rename(&old, &app); // put the old one back
+            return Err(format!("Can't replace the app: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&work);
+        crate::trace(&format!("update: {tag} installed at {}", app.display()));
+        let v = tag.trim_start_matches('v').to_string();
+        *INSTALLED.lock().unwrap() = Some(v.clone());
+        Ok(Outcome::Ready(v))
+    }
+
+    /// The full path: the release's zip, checked and unpacked into `work`.
+    fn full_app(a: &ureq::Agent, rel: &serde_json::Value, work: &Path) -> Result<PathBuf, String> {
         let asset = rel["assets"].as_array().and_then(|v| v.iter().find(|x| x["name"].as_str() == Some(ASSET))).ok_or(format!("The latest release has no {ASSET}."))?;
         let url = asset["browser_download_url"].as_str().ok_or("No download link.")?;
         let size = asset["size"].as_u64().unwrap_or(0);
         let digest = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase);
         let mut bytes = Vec::with_capacity(size as usize);
-        a.get(url).call().map_err(|e| format!("Download failed: {e}"))?.into_reader().take(256 << 20).read_to_end(&mut bytes).map_err(|e| format!("Download failed: {e}"))?;
+        bytes.extend(fetch(a, url).map_err(|e| format!("Download failed: {e}"))?);
         if size != 0 && bytes.len() as u64 != size {
             return Err(format!("Download incomplete: {} of {size} bytes.", bytes.len()));
         }
@@ -357,28 +439,14 @@ mod mac {
         if bytes.len() < 4 || &bytes[..2] != b"PK" {
             return Err("Download is not a zip file.".into());
         }
-        let work = side(&app, ".ArkImage-update").ok_or("No folder for the update.")?;
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).map_err(|e| format!("Can't write next to the app ({}): {e}", work.display()))?;
         let zip = work.join(ASSET);
         std::fs::write(&zip, &bytes).map_err(|e| format!("Can't write the download: {e}"))?;
-        let ok = std::process::Command::new("/usr/bin/ditto").arg("-x").arg("-k").arg(&zip).arg(&work).status().is_ok_and(|s| s.success());
+        let ok = std::process::Command::new("/usr/bin/ditto").arg("-x").arg("-k").arg(&zip).arg(work).status().is_ok_and(|s| s.success());
         let new = work.join("ArkImage.app");
         if !ok || !new.join("Contents/MacOS/ArkImage").exists() {
             return Err("The download did not hold ArkImage.app.".into());
         }
-        let old = side(&app, ".ArkImage.app.old").ok_or("No folder for the update.")?;
-        let _ = std::fs::remove_dir_all(&old);
-        std::fs::rename(&app, &old).map_err(|e| format!("Can't replace the app: {e}"))?;
-        if let Err(e) = std::fs::rename(&new, &app) {
-            let _ = std::fs::rename(&old, &app); // put the old one back
-            return Err(format!("Can't replace the app: {e}"));
-        }
-        let _ = std::fs::remove_dir_all(&work);
-        crate::trace(&format!("update: {tag} installed at {}", app.display()));
-        let v = tag.trim_start_matches('v').to_string();
-        *INSTALLED.lock().unwrap() = Some(v.clone());
-        Ok(Outcome::Ready(v))
+        Ok(new)
     }
 }
 

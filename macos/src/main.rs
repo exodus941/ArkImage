@@ -14,6 +14,7 @@ mod bindings;
 mod chrome;
 mod config;
 mod decode;
+mod delta;
 mod dialog;
 mod events;
 mod filters;
@@ -82,6 +83,26 @@ fn main() {
         }
         default_hook(info);
     }));
+    // --make-patch <old program> <new file> <patch>: the publish script's delta step
+    {
+        let a: Vec<String> = std::env::args().skip(1).collect();
+        if a.first().map(String::as_str) == Some("--make-patch") && a.len() >= 4 {
+            let r = match (std::fs::read(&a[1]), std::fs::read(&a[2])) {
+                (Ok(o), Ok(n)) => delta::make(&o, &n).and_then(|p| std::fs::write(&a[3], &p).map(|_| p.len()).map_err(|e| e.to_string())),
+                _ => Err("cannot read the files".into()),
+            };
+            match r {
+                Ok(n) => {
+                    println!("patch {n} bytes");
+                    std::process::exit(0)
+                }
+                Err(e) => {
+                    eprintln!("make-patch: {e}");
+                    std::process::exit(1)
+                }
+            }
+        }
+    }
     let mut arg = std::env::args_os().nth(1).map(PathBuf::from);
     // Command-line install and uninstall (Apps & features runs `--uninstall`).
     match arg.as_deref().and_then(|a| a.to_str()) {
