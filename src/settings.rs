@@ -345,7 +345,7 @@ fn page(i: usize) -> Vec<Ctl> {
             Version,
         ],
         1 => vec![
-            Check("Keep the top menu bar visible (Lock, hotkey `)", BoolF::LockTop),
+            Check("Keep the title bar visible (Lock, hotkey `)", BoolF::LockTop),
             Check("Keep the bottom control bar visible (Lock, hotkey ~)", BoolF::LockBottom),
             Check("Show the top of the image if the image is bigger than window", BoolF::AlignTop),
             Check("Stretch Small Images", BoolF::StretchSmall),

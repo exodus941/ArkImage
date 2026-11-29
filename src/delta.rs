@@ -82,3 +82,18 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod real {
+    /// A published patch applied to the archived published exe it starts from:
+    /// ARKIMAGE_PATCH_OLD (exe), ARKIMAGE_PATCH (zpatch), ARKIMAGE_PATCH_NEW (expected exe).
+    #[test]
+    #[ignore]
+    fn published_patch_gives_the_published_exe() {
+        let r = |k: &str| std::fs::read(std::env::var(k).unwrap()).unwrap();
+        let (old, patch, new) = (r("ARKIMAGE_PATCH_OLD"), r("ARKIMAGE_PATCH"), r("ARKIMAGE_PATCH_NEW"));
+        let got = super::apply(&old, &patch, new.len()).unwrap();
+        eprintln!("patch {} bytes, exe {} bytes", patch.len(), new.len());
+        assert_eq!(super::sha256(&got), super::sha256(&new));
+    }
+}

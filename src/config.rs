@@ -482,7 +482,7 @@ impl Config {
              click_side_turn = {}\n\
              ; resize filter when filtering is on: 0 bilinear, 1 bicubic, 2 Lanczos3, 3 Lanczos4, 4 Mitchell\n\
              interp = {}\n\
-             ; keep the top menu / bottom control bar visible\n\
+             ; keep the title bar / bottom control bar visible\n\
              lock_top = {}\n\
              lock_bottom = {}\n\
              ; slide between images: 0 off, 250 on\n\

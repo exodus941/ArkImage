@@ -458,6 +458,11 @@ impl ApplicationHandler<UserEvent> for Master {
         #[cfg(windows)]
         crate::stackdump::beat();
         crate::install::OPEN_WINDOWS.store(self.windows.len().max(1), std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut seen = std::collections::HashSet::new();
+            let dups = self.windows.iter().filter_map(|w| w.cur_entry()).filter(|e| !seen.insert(e.clone())).count();
+            crate::install::DUPLICATES.store(dups, std::sync::atomic::Ordering::Relaxed);
+        }
         // Test hook: ARKIMAGE_TEST_STALL stops the main thread once for 5 s (the watchdog's check)
         static STALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if std::env::var_os("ARKIMAGE_TEST_STALL").is_some() && self.started && !STALLED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -469,7 +474,7 @@ impl ApplicationHandler<UserEvent> for Master {
         if let Ok(v) = std::env::var("ARKIMAGE_TEST_ACTION") {
             if let Some((id, n)) = v.split_once(':') {
                 let n: usize = n.parse().unwrap_or(usize::MAX);
-                if !ACTED.load(std::sync::atomic::Ordering::Relaxed) && self.windows.iter().filter(|w| w.cur_entry().is_some()).count() >= n {
+                if !ACTED.load(std::sync::atomic::Ordering::Relaxed) && !self.windows.is_empty() && self.windows.iter().filter(|w| w.cur_entry().is_some()).count() >= n {
                     ACTED.store(true, std::sync::atomic::Ordering::Relaxed);
                     if let Some(w) = self.windows.last_mut() {
                         w.test_action(el, id);

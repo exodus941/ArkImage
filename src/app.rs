@@ -426,7 +426,7 @@ const HELP: &[(&str, &str)] = &[
     ("Alt+Enter  F11  Middle click", "Full screen"),
     ("Ctrl+Shift+A", "Always on top"),
     ("F5  Shift+F5", "Settings / reload settings file"),
-    ("`  ~", "Lock top menu / lock control bar"),
+    ("`  ~", "Lock title bar / lock control bar"),
     ("F1  X  Esc", "This help / exit"),
 ];
 
@@ -3430,7 +3430,7 @@ impl App {
                 self.request_redraw();
             }
             K::KeyA if p && sh => self.toggle_on_top(),
-            // ` locks the top menu, ~ (Shift+`) locks the bottom control bar, as in Honeyview.
+            // ` locks the title bar, ~ (Shift+`) locks the bottom control bar, as in Honeyview.
             K::Backquote if sh => {
                 self.cfg.lock_bottom = !self.cfg.lock_bottom;
                 self.request_redraw();
@@ -3666,7 +3666,6 @@ impl App {
             ]
         };
         match kind {
-            "view" => view_items(),
             // playback speed: 0.25x to 4x in 0.25 steps
             "speed" => (1..=16)
                 .map(|q| {
@@ -3674,18 +3673,6 @@ impl App {
                     C(format!("spd:{q}"), format!("{}\u{d7}", chrome::fmt_speed(v)), "", (self.anim_speed - v).abs() < 0.01)
                 })
                 .collect(),
-            "edit" => vec![
-                I("clip".into(), "Copy to Clipboard".into(), "Ctrl+C", has),
-                I("editor".into(), "Open with Image Editor".into(), "Ctrl+E", has),
-            ],
-            "copyto" => vec![
-                I("copy1".into(), "Copy to Photo Folder 1".into(), "\\", has),
-                I("move1".into(), "Move to Photo Folder 1".into(), "Ctrl+\\", has),
-                I("copy2".into(), "Copy to Photo Folder 2".into(), "Shift+\\", has),
-                S,
-                I("pfset".into(), "Photo Folder Settings".into(), "", true),
-                I("pfopen".into(), "Open Photo Folder 1".into(), "", !cfg.photo_folder1.is_empty()),
-            ],
             _ => vec![
                 I("open".into(), "Open".into(), "F2", true),
                 I("open_folder".into(), "Open Folder".into(), "F", true),
@@ -3752,30 +3739,40 @@ impl App {
                     C("fliph".into(), "Flip Horizontal".into(), "Ctrl+Shift+M", v.flip_h),
                     C("flipv".into(), "Flip Vertical".into(), "Ctrl+Shift+F", v.flip_v),
                 ]),
-                // on: 250 ms; off: none
-                C("slide_toggle".into(), "Slide Animation".into(), "", cfg.slide_ms > 0),
                 S,
                 C("info".into(), "File/EXIF Information".into(), "Tab", self.show_info),
                 C("name".into(), "File Name".into(), "Shift+Tab", self.show_name),
                 I("copyinfo".into(), "Copy File Information".into(), "Ctrl+Shift+C", has),
                 I("delete".into(), "Delete".into(), "Del", has),
-                Sub("Copy to".into(), vec![
-                    I("copy1".into(), "Copy to Photo Folder 1".into(), "\\", has),
-                    I("move1".into(), "Move to Photo Folder 1".into(), "Ctrl+\\", has),
-                    I("copy2".into(), "Copy to Photo Folder 2".into(), "Shift+\\", has),
-                ]),
+                Sub("Copy to".into(), {
+                    let mut v = vec![
+                        I("copy1".into(), "Copy to Photo Folder 1".into(), "\\", has),
+                        I("move1".into(), "Move to Photo Folder 1".into(), "Ctrl+\\", has),
+                        I("copy2".into(), "Copy to Photo Folder 2".into(), "Shift+\\", has),
+                        S,
+                        I("pfset".into(), "Photo Folder Settings".into(), "", true),
+                    ];
+                    // an open entry only for a folder that is set
+                    if !cfg.photo_folder1.is_empty() {
+                        v.push(I("pfopen".into(), "Open Photo Folder 1".into(), "", true));
+                    }
+                    if !cfg.photo_folder2.is_empty() {
+                        v.push(I("pfopen2".into(), "Open Photo Folder 2".into(), "", true));
+                    }
+                    v
+                }),
                 I("editor".into(), "Open with Image Editor".into(), "Ctrl+E", has),
                 I("clip".into(), "Copy to Clipboard".into(), "Ctrl+C", has),
                 S,
                 C("full".into(), "Full Screen".into(), "F11", self.fullscreen),
                 C("ontop".into(), "Always on Top".into(), "Ctrl+Shift+A", self.on_top),
-                C("locktop".into(), "Lock Top Menu".into(), "`", cfg.lock_top),
+                C("locktop".into(), "Lock Title Bar".into(), "`", cfg.lock_top),
                 C("lockbar".into(), "Lock Control Bar".into(), "~", cfg.lock_bottom),
                 S,
                 I("config".into(), "Settings".into(), "F5", true),
                 I("reload".into(), "Reload Settings File".into(), "Shift+F5", true),
                 I("help".into(), "Hotkeys".into(), "F1", true),
-                I("closedup".into(), "Close Duplicates".into(), "", true),
+                I("closedup".into(), crate::install::close_dups_label(crate::install::DUPLICATES.load(std::sync::atomic::Ordering::Relaxed)), "", crate::install::DUPLICATES.load(std::sync::atomic::Ordering::Relaxed) > 0),
                 I("closeall".into(), crate::install::close_all_label(crate::install::OPEN_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)), "", true),
                 I("exit".into(), "Exit".into(), "X", true),
             ],
@@ -4575,11 +4572,6 @@ impl App {
             self.set_anim_speed(q as f32 / 4.0);
             return;
         }
-        if id == "slide_toggle" {
-            self.cfg.slide_ms = if self.cfg.slide_ms > 0 { 0 } else { 250 };
-            self.cfg.save();
-            return;
-        }
         match id {
             "open" => self.open_dialog(),
             "open_folder" => self.open_folder_dialog(),
@@ -4693,6 +4685,10 @@ impl App {
             "pfset" => self.open_settings(el, settings::TABS.len() - 1),
             "pfopen" => {
                 let p = PathBuf::from(&self.cfg.photo_folder1);
+                Self::open_in_shell(&p);
+            }
+            "pfopen2" => {
+                let p = PathBuf::from(&self.cfg.photo_folder2);
                 Self::open_in_shell(&p);
             }
             "editor" => self.open_editor(),

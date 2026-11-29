@@ -83,26 +83,26 @@ pub const CARD_BLUR: f32 = 64.0;
 const CARD_TINT: f32 = 0.6;
 
 /// One box-blur pass of radius `r` along rows (`step` 1) or columns (`step` = width)
-/// over `v` (3 channels per pixel), `n` lines of `len` pixels.
+/// over `v` (4 channels per pixel: colour, then glass left), `n` lines of `len` pixels.
 fn box_pass(v: &mut [f32], tmp: &mut [f32], len: usize, n: usize, step: usize, line: usize, r: usize) {
     let k = 1.0 / (2 * r + 1) as f32;
     for l in 0..n {
-        let at = |i: usize| (l * line + i * step) * 3;
-        let mut acc = [0f32; 3];
+        let at = |i: usize| (l * line + i * step) * 4;
+        let mut acc = [0f32; 4];
         // edge pixels repeat outward
         for j in 0..=2 * r {
             let i = j.saturating_sub(r).min(len - 1);
-            for ch in 0..3 {
+            for ch in 0..4 {
                 acc[ch] += v[at(i) + ch];
             }
         }
         for i in 0..len {
-            for ch in 0..3 {
+            for ch in 0..4 {
                 tmp[at(i) + ch] = acc[ch] * k;
             }
             let out = i.saturating_sub(r);
             let inn = (i + r + 1).min(len - 1);
-            for ch in 0..3 {
+            for ch in 0..4 {
                 acc[ch] += v[at(inn) + ch] - v[at(out) + ch];
             }
         }
@@ -125,7 +125,7 @@ fn frost_forget() {
 }
 
 fn frost(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, tint: u32, ta: f32) {
-    use crate::render::{glass_real, mix, sd_rrect};
+    use crate::render::{mix, sd_rrect};
     let (x0, y0) = (x.floor().max(0.0) as usize, y.floor().max(0.0) as usize);
     let (x1, y1) = (((x + w).ceil() as usize).min(c.w), ((y + h).ceil() as usize).min(c.h));
     if x1 <= x0 || y1 <= y0 {
@@ -136,7 +136,9 @@ fn frost(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, tint
     // whole area first took 92 to 121 ms a frame for the Hotkeys card at 3420x2148 (the
     // empty card 32 to 39), so every fade and hover crawled. Blur only the box around
     // those pixels, and nothing when there are none.
-    let plain = |p: u32| !crate::render::is_glass(p) && !crate::render::is_hole(p);
+    // Glass that carries something drawn over it (text, a panel) blurs too: kept sharp,
+    // the start screen's text showed through the Close All card (user's screenshot).
+    let plain = |p: u32| !crate::render::is_hole(p) && (!crate::render::is_glass(p) || crate::render::glass_left(p) < 255 || p & 0xFF_FFFF != 0);
     let (mut bx0, mut by0, mut bx1, mut by1) = (usize::MAX, usize::MAX, 0, 0);
     for py in y0..y1 {
         let row = &c.buf[py * c.w + x0..py * c.w + x1];
@@ -162,19 +164,18 @@ fn frost(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, tint
             key = (key ^ p as u64).wrapping_mul(0x100_0000_01b3);
         }
     }
-    let kept = any_plain && KEPT.with(|k| k.borrow().0 == key && k.borrow().1.len() == sw * sh * 3);
-    let mut v = if kept { KEPT.with(|k| std::mem::take(&mut k.borrow_mut().1)) } else { vec![0f32; sw * sh * 3] };
+    let kept = any_plain && KEPT.with(|k| k.borrow().0 == key && k.borrow().1.len() == sw * sh * 4);
+    let mut v = if kept { KEPT.with(|k| std::mem::take(&mut k.borrow_mut().1)) } else { vec![0f32; sw * sh * 4] };
     if !kept {
         for yy in 0..sh {
             for xx in 0..sw {
-                let mut p = c.buf[(sy0 + yy) * c.w + sx0 + xx];
-                if crate::render::is_glass(p) {
-                    p = glass_real(p);
-                }
-                let i = (yy * sw + xx) * 3;
+                // colour drawn (premultiplied over the glass), then how much glass is left
+                let p = c.buf[(sy0 + yy) * c.w + sx0 + xx];
+                let i = (yy * sw + xx) * 4;
                 v[i] = (p >> 16 & 0xFF) as f32;
                 v[i + 1] = (p >> 8 & 0xFF) as f32;
                 v[i + 2] = (p & 0xFF) as f32;
+                v[i + 3] = if crate::render::is_glass(p) { crate::render::glass_left(p) as f32 } else { 0.0 };
             }
         }
     }
@@ -207,17 +208,20 @@ fn frost(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, tint
                 c.buf[i] = last.1;
                 continue;
             }
-            let out = if crate::render::is_glass(orig) {
+            let blurred = any_plain && px >= sx0 && px < sx1 && py >= sy0 && py < sy1;
+            let out = if crate::render::is_glass(orig) && !blurred {
                 mix(orig, 0, ka)
             } else if crate::render::is_hole(orig) {
                 // over the GPU image layer: the GPU blurs the layer, the tint goes over it
                 mix(crate::render::hole_with_class(orig, crate::render::BLUR_CARD), tint, ka)
             } else {
-                let j = ((py - sy0) * sw + px - sx0) * 3;
+                let j = ((py - sy0) * sw + px - sx0) * 4;
                 let q = |k: usize| v[j + k].round().clamp(0.0, 255.0) as u32;
-                mix(q(0) << 16 | q(1) << 8 | q(2), tint, ka)
+                let rgb = q(0) << 16 | q(1) << 8 | q(2);
+                // glass left after the blur stays glass, darkened as bare glass is
+                if q(3) >= 1 { mix(crate::render::glass_px(q(3), rgb), 0, ka) } else { mix(rgb, tint, ka) }
             };
-            let plain_px = !crate::render::is_glass(orig) && !crate::render::is_hole(orig);
+            let plain_px = blurred && !crate::render::is_hole(orig);
             c.buf[i] = if cov >= 1.0 { out } else { mix(orig, out, (cov * 255.0) as u32) };
             // a plain pixel's result depends on the blur at its place, not on its value
             last = (orig, out, cov >= 1.0 && !plain_px);

@@ -306,6 +306,14 @@ pub enum Card {
 /// Open windows, kept by the master each tick; the Close All label names the count.
 pub static OPEN_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
+/// Windows that Close Duplicates would close, kept by the master each tick.
+pub static DUPLICATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// "Close 2 Duplicates"; none reads "Close Duplicates" (the entry is then off).
+pub fn close_dups_label(n: usize) -> String {
+    match n { 0 => "Close Duplicates".into(), 1 => "Close 1 Duplicate".into(), _ => format!("Close {n} Duplicates") }
+}
+
 /// "Close All 3 Instances"; one window reads "Close 1 Instance".
 pub fn close_all_label(n: usize) -> String {
     if n == 1 { "Close 1 Instance".into() } else { format!("Close All {n} Instances") }
@@ -371,5 +379,17 @@ impl Card {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    #[test]
+    fn counts_in_labels() {
+        assert_eq!(super::close_dups_label(0), "Close Duplicates");
+        assert_eq!(super::close_dups_label(1), "Close 1 Duplicate");
+        assert_eq!(super::close_dups_label(3), "Close 3 Duplicates");
+        assert_eq!(super::close_all_label(1), "Close 1 Instance");
+        assert_eq!(super::close_all_label(4), "Close All 4 Instances");
     }
 }
