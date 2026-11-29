@@ -19,10 +19,49 @@ use drawing::{draw, dropdown, DrawState};
 pub const W: f64 = 880.0;
 pub const H: f64 = 600.0;
 
-pub const SWATCHES: [u32; 15] = [
-    0x202020, 0x101010, 0x000000, 0x404040, 0x808080, 0xC0C0C0, 0xFFFFFF, 0x1B3A5C, 0x2B5797, 0x5A2D82, 0x7A1F3D, 0x8A4B08, 0x2E5E2E,
-    0x3D5A5A, 0x4B3B2F,
-];
+/// RGB to hue (0..360), saturation and brightness (0..100), as ArkVid's subtitle colour.
+pub fn to_hsb(c: u32) -> (f32, f32, f32) {
+    let (r, g, b) = (((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let d = max - r.min(g).min(b);
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let h = if h < 0.0 { h + 360.0 } else { h };
+    (h, if max == 0.0 { 0.0 } else { d / max * 100.0 }, max * 100.0)
+}
+
+/// The hue last set or seen. A grey has no hue of its own, so dragging S up from a grey
+/// keeps the hue the user chose instead of jumping to red.
+static LAST_HUE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `to_hsb`, with a grey taking the remembered hue.
+fn hsb_of(c: u32) -> (f32, f32, f32) {
+    let (h, s, b) = to_hsb(c);
+    if s.round() > 0.0 {
+        LAST_HUE.store(h.round() as u32 % 360, std::sync::atomic::Ordering::Relaxed);
+        (h, s, b)
+    } else {
+        (LAST_HUE.load(std::sync::atomic::Ordering::Relaxed) as f32, s, b)
+    }
+}
+
+pub fn from_hsb(h: f32, s: f32, v: f32) -> u32 {
+    let (s, v) = ((s / 100.0).clamp(0.0, 1.0), (v / 100.0).clamp(0.0, 1.0));
+    let h = h.rem_euclid(360.0);
+    let f = |n: f32| {
+        let k = (n + h / 60.0) % 6.0;
+        v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
+    };
+    let to = |x: f32| (x * 255.0).round() as u32;
+    (to(f(5.0)) << 16) | (to(f(3.0)) << 8) | to(f(1.0))
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BoolF {
@@ -42,6 +81,8 @@ pub enum BoolF {
     /// Clamp Ringing of the selected filter preset.
     Clamp,
     Acrylic,
+    /// The slide and motion blur between images.
+    Transition,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -61,6 +102,11 @@ pub enum NumF {
     Amount,
     Radius,
     Threshold,
+    /// The background colour as hex, and as hue, saturation and brightness.
+    Hex,
+    Hue,
+    Sat,
+    Bri,
 }
 
 /// The Filters tab's index in TABS.
@@ -102,6 +148,7 @@ impl BoolF {
             BoolF::Gpu => c.gpu,
             BoolF::Clamp => crate::filters::get(&c.filter_presets, c.filter).clamp,
             BoolF::Acrylic => c.acrylic,
+            BoolF::Transition => c.slide_ms > 0,
         }
     }
     /// False for a switch the user may not change now (a built-in preset's Clamp Ringing).
@@ -125,6 +172,7 @@ impl BoolF {
             BoolF::AutoUpdate => c.auto_update = v,
             BoolF::Gpu => c.gpu = v,
             BoolF::Acrylic => c.acrylic = v,
+            BoolF::Transition => c.slide_ms = if v { 250 } else { 0 },
             BoolF::Clamp => {
                 if let Some(p) = user_preset(c) {
                     p.clamp = v;
@@ -190,7 +238,12 @@ impl NumF {
     pub fn spec(self, c: &Config) -> (i64, i64, i64, i64, &'static str) {
         use crate::filters as f;
         let p = f::get(&c.filter_presets, c.filter);
+        let (h, s, b) = hsb_of(c.bg_color);
         match self {
+            NumF::Hex => (c.bg_color as i64, 1, 0, 0xFFFFFF, ""),
+            NumF::Hue => (h.round() as i64 % 360, 1, 0, 359, "°"),
+            NumF::Sat => (s.round() as i64, 1, 0, 100, "%"),
+            NumF::Bri => (b.round() as i64, 1, 0, 100, "%"),
             NumF::ThumbCacheMb => (c.thumb_cache_mb as i64, 256, 0, 16384, "MB"),
             NumF::Amount => (p.amount as i64, 10, 0, f::AMOUNT_MAX as i64, ""),
             NumF::Radius => (p.radius as i64, 10, f::RADIUS_MIN as i64, f::RADIUS_MAX as i64, "px"),
@@ -201,10 +254,20 @@ impl NumF {
     pub fn show(self, c: &Config) -> String {
         let (v, _, _, _, unit) = self.spec(c);
         let num = match self {
+            NumF::Hex => return format!("#{v:06X}"),
+            NumF::Hue | NumF::Sat | NumF::Bri => return format!("{v}{unit}"),
             NumF::Amount | NumF::Radius => format!("{:.2}", v as f64 / 100.0),
             _ => v.to_string(),
         };
         if unit.is_empty() { num } else { format!("{num} {unit}") }
+    }
+    /// H, S and B change when dragged sideways, as in ArkVid.
+    pub fn drags(self) -> bool {
+        matches!(self, NumF::Hue | NumF::Sat | NumF::Bri)
+    }
+    /// Value per design px of drag: each crosses its whole range in 200 px.
+    pub fn drag_step(self) -> f32 {
+        if self == NumF::Hue { 1.8 } else { 0.5 }
     }
     pub fn editable(self, c: &Config) -> bool {
         !matches!(self, NumF::Amount | NumF::Radius | NumF::Threshold) || !preset_locked(c)
@@ -224,10 +287,18 @@ impl NumF {
     /// The value as typed: the shown number without its unit.
     pub fn plain(self, c: &Config) -> String {
         let v = self.spec(c).0;
+        if self == NumF::Hex {
+            return format!("#{v:06X}");
+        }
         if self.decimals() { format!("{:.2}", v as f64 / 100.0) } else { v.to_string() }
     }
     /// Parse typed text into the stored unit; None if it is not a number.
     pub fn parse(self, s: &str) -> Option<i64> {
+        if self == NumF::Hex {
+            // six hex digits, with or without '#'; anything shorter waits for more typing
+            let h = s.trim().trim_start_matches('#');
+            return (h.len() == 6).then(|| i64::from_str_radix(h, 16).ok()).flatten();
+        }
         let x: f64 = s.trim().parse().ok().filter(|x: &f64| x.is_finite())?;
         Some(if self.decimals() { (x * 100.0).round() as i64 } else { x.round() as i64 })
     }
@@ -238,7 +309,15 @@ impl NumF {
         }
         let (_, _, lo, hi, _) = self.spec(c);
         let nv = v.clamp(lo, hi);
+        let (h, s, b) = hsb_of(c.bg_color);
         match self {
+            NumF::Hex => c.bg_color = nv as u32,
+            NumF::Hue => {
+                LAST_HUE.store(nv as u32, std::sync::atomic::Ordering::Relaxed);
+                c.bg_color = from_hsb(nv as f32, s, b)
+            }
+            NumF::Sat => c.bg_color = from_hsb(h, nv as f32, b),
+            NumF::Bri => c.bg_color = from_hsb(h, s, nv as f32),
             NumF::ThumbCacheMb => c.thumb_cache_mb = nv as u64,
             NumF::Amount => user_preset(c).into_iter().for_each(|p| p.amount = nv as u16),
             NumF::Radius => user_preset(c).into_iter().for_each(|p| p.radius = nv as u16),
@@ -268,7 +347,8 @@ enum Ctl {
     Check(&'static str, BoolF),
     Choice(&'static str, ChoiceF),
     Num(&'static str, NumF),
-    Swatches(&'static str),
+    /// Background colour: a preview box, then hex, hue, saturation and brightness fields.
+    Colour(&'static str),
     Path(&'static str, PathF),
     Button(&'static str, Act),
     /// Two buttons on one row; the second is greyed when `bool` is false.
@@ -290,7 +370,6 @@ pub enum Act {
     Toggle(BoolF),
     Choice(ChoiceF),
     Step(NumF, i64),
-    Swatch(u32),
     Browse(PathF),
     Clear(PathF),
     OpenIni,
@@ -350,9 +429,10 @@ fn page(i: usize) -> Vec<Ctl> {
             Check("Show the top of the image if the image is bigger than window", BoolF::AlignTop),
             Check("Stretch Small Images", BoolF::StretchSmall),
             Check("Acrylic background (if supported) for single instances", BoolF::Acrylic),
+            Check("Transition animation between images (slide and motion blur)", BoolF::Transition),
             Gap,
             Choice("Default view:", ChoiceF::ViewMode),
-            Swatches("Background Color:"),
+            Colour("Background Color:"),
         ],
         2 => vec![
             Check("Use GPU acceleration when available", BoolF::Gpu),
@@ -644,5 +724,32 @@ impl Drop {
             self.hover = h;
             self.hover_at = std::time::Instant::now();
         }
+    }
+}
+
+#[cfg(test)]
+mod colour_tests {
+    use super::*;
+
+    /// Every grey and a spread of colours survive hex to HSB and back.
+    #[test]
+    fn hsb_round_trips() {
+        for c in [0x202020, 0x000000, 0xFFFFFF, 0x1B3A5C, 0x2B5797, 0x7A1F3D, 0x8A4B08, 0xFF4040] {
+            let (h, s, v) = to_hsb(c);
+            assert_eq!(from_hsb(h, s, v), c, "{c:06X}");
+        }
+    }
+
+    /// The hex field takes six digits, with or without '#'; anything else waits.
+    #[test]
+    fn hex_field_parses() {
+        assert_eq!(NumF::Hex.parse("#1b3a5c"), Some(0x1B3A5C));
+        assert_eq!(NumF::Hex.parse("1B3A5C"), Some(0x1B3A5C));
+        assert_eq!(NumF::Hex.parse("#1B3A"), None);
+        let mut c = Config::default();
+        NumF::Hex.set(&mut c, 0x2B5797);
+        assert_eq!(NumF::Hex.show(&c), "#2B5797");
+        NumF::Bri.set(&mut c, 100);
+        assert_eq!(to_hsb(c.bg_color).2.round(), 100.0);
     }
 }

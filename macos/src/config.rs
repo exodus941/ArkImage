@@ -240,6 +240,12 @@ pub fn dedicated_vram() -> Option<u64> {
 }
 
 
+/// The window name: "ArkImage-Test" for a test copy (ARKIMAGE_CONFIG_DIR set), so its
+/// windows are never taken for the user's own.
+pub fn app_title() -> &'static str {
+    if std::env::var_os("ARKIMAGE_CONFIG_DIR").is_some() { "ArkImage-Test" } else { "ArkImage" }
+}
+
 /// Where this copy keeps its settings (the user's rules, 2026-11-16):
 /// 1. ARKIMAGE_CONFIG_DIR, when set (tests: a test copy never touches the user's settings).
 /// 2. AppData's ArkImage.ini, when it exists: it always wins.
@@ -319,6 +325,10 @@ impl Config {
         return pick_dir();
         #[cfg(not(windows))]
         {
+            // A test copy keeps its own settings, lock and socket (it joined the user's app before).
+            if let Some(d) = std::env::var_os("ARKIMAGE_CONFIG_DIR") {
+                return PathBuf::from(d);
+            }
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(d) = exe.parent() {
                     if d.join("ArkImage.ini").exists() {
