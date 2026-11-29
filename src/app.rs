@@ -742,6 +742,11 @@ pub struct App {
     hover_at: Instant,
     /// A number field's value before typing started (Esc puts it back).
     num_edit_orig: Option<i64>,
+    /// The colour field's text is selected: the first key typed replaces it.
+    num_fresh: bool,
+    /// Dragging an H, S or B field sideways (as ArkVid): field, start x, start value,
+    /// whether it has moved past the 3 px dead zone, and the Shift factor in force.
+    hsb_drag: Option<(settings::NumF, f32, f32, bool, f32)>,
     /// The binding whose action menu is open: (keyboard slot?, index).
     pending_bind: Option<(bool, usize)>,
     /// Shared with the decode threads so the EXIF setting applies without a restart.
@@ -994,6 +999,8 @@ impl App {
             tip_fx: Vec::new(),
             hover_at: Instant::now(),
             num_edit_orig: None,
+            num_fresh: false,
+            hsb_drag: None,
             pending_bind: None,
             exif_flag: sh.exif_flag.clone(),
             picker: picker::Picker::default(),
@@ -2257,9 +2264,9 @@ impl App {
                     .map(|c| format!(" - {}x{}", c.1.orig_w, c.1.orig_h))
                     .unwrap_or_default();
                 let z = self.layout.map(|l| format!(" - {:.0}%", l.z * 100.0)).unwrap_or_default();
-                format!("{} - [{}/{}]{}{} - ArkImage", e.name(), pl.index + 1, pl.entries.len(), dims, z)
+                format!("{} - [{}/{}]{}{} - {}", e.name(), pl.index + 1, pl.entries.len(), dims, z, crate::config::app_title())
             }
-            _ => "ArkImage".to_string(),
+            _ => crate::config::app_title().to_string(),
         };
         if t != self.last_title {
             w.set_title(&t);
@@ -3493,9 +3500,9 @@ impl App {
         match &self.playlist {
             Some(pl) if !pl.entries.is_empty() => {
                 let folder = pl.container.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                format!("{folder} > {} [{}/{}] - ArkImage", pl.get(pl.index).map(|e| e.name()).unwrap_or_default(), pl.index + 1, pl.entries.len())
+                format!("{folder} > {} [{}/{}] - {}", pl.get(pl.index).map(|e| e.name()).unwrap_or_default(), pl.index + 1, pl.entries.len(), crate::config::app_title())
             }
-            _ => "ArkImage".to_string(),
+            _ => crate::config::app_title().to_string(),
         }
     }
 
@@ -4106,10 +4113,18 @@ impl App {
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.settings_redraw(),
             WindowEvent::CursorMoved { position, .. } => {
+                if self.hsb_drag.is_some() {
+                    self.hsb_drag_move(position.x as f32);
+                }
                 if let Some(s) = &mut self.settings {
                     s.cursor = (position.x as f32, position.y as f32);
                     let h = s.hit(s.cursor.0, s.cursor.1);
                     if h != s.hover {
+                        // a field that drags shows the sideways cursor
+                        let drag = |a: Option<settings::Act>| matches!(a, Some(settings::Act::NumEdit(f)) if f.drags());
+                        if drag(h) != drag(s.hover) && self.hsb_drag.is_none() {
+                            s.window.set_cursor(if drag(h) { winit::window::CursorIcon::EwResize } else { winit::window::CursorIcon::Default });
+                        }
                         s.hover = h;
                         s.window.request_redraw();
                     }
@@ -4133,8 +4148,23 @@ impl App {
                     s.hover = h;
                 }
             }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } if self.hsb_drag.is_some() => {
+                // a click without a drag types a value; a drag keeps what it set
+                if let Some((f, _, _, false, _)) = self.hsb_drag.take() {
+                    self.settings_act(el, settings::Act::NumEdit(f));
+                }
+            }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 let act = self.settings.as_ref().and_then(|s| s.hit(s.cursor.0, s.cursor.1));
+                if let Some(settings::Act::NumEdit(f)) = act {
+                    if f.drags() {
+                        // the field being typed in applies its text first
+                        let x = self.settings.as_ref().map_or(0.0, |s| s.cursor.0);
+                        self.num_edit_end(true);
+                        self.hsb_drag = Some((f, x, f.spec(&self.cfg).0 as f32, false, 1.0));
+                        return;
+                    }
+                }
                 if let Some(a) = act {
                     self.settings_act(el, a);
                 }
@@ -4232,6 +4262,30 @@ impl App {
         self.settings_redraw();
     }
 
+    /// Dragging an H, S or B field: 200 design px cross the range, Shift 5 times faster.
+    fn hsb_drag_move(&mut self, x: f32) {
+        let Some((f, mut x0, mut v0, moved, mut fast)) = self.hsb_drag else { return };
+        let sf = self.settings.as_ref().map_or(1.0, |s| s.window.scale_factor() as f32);
+        let now_fast = if self.mods.shift_key() { 5.0 } else { 1.0 };
+        if !moved && ((x - x0) / sf).abs() <= 3.0 {
+            return;
+        }
+        if !moved || now_fast != fast {
+            // start (or change speed) from here, with no jump over the dead zone
+            x0 = x;
+            v0 = f.spec(&self.cfg).0 as f32;
+            fast = now_fast;
+        }
+        self.hsb_drag = Some((f, x0, v0, true, fast));
+        let v = v0 + (x - x0) / sf * f.drag_step() * fast;
+        // hue goes round; saturation and brightness stop at their ends
+        let v = if f == settings::NumF::Hue { v.rem_euclid(360.0) } else { v };
+        let before = self.cfg.clone();
+        f.set(&mut self.cfg, v.round() as i64);
+        self.apply_settings(&before);
+        self.settings_redraw();
+    }
+
     /// Typing into a number field: show each valid value live.
     fn num_edit_key(&mut self, code: KeyCode, text: &str) {
         let Some(s) = &mut self.settings else { return };
@@ -4241,11 +4295,17 @@ impl App {
             KeyCode::Escape => return self.num_edit_end(false),
             KeyCode::Enter | KeyCode::NumpadEnter => return self.num_edit_end(true),
             KeyCode::Backspace => {
+                if std::mem::take(&mut self.num_fresh) { buf.clear(); }
                 buf.pop();
             }
             _ => {
+                if !text.is_empty() && std::mem::take(&mut self.num_fresh) { buf.clear(); }
                 for ch in text.chars() {
-                    let ok = ch.is_ascii_digit() || (ch == '.' && f.decimals() && !buf.contains('.'));
+                    let ok = if f == settings::NumF::Hex {
+                        ch.is_ascii_hexdigit() || (ch == '#' && buf.is_empty())
+                    } else {
+                        ch.is_ascii_digit() || (ch == '.' && f.decimals() && !buf.contains('.'))
+                    };
                     if ok && buf.len() < 8 {
                         buf.push(ch);
                     }
@@ -4280,7 +4340,6 @@ impl App {
             }
             Act::Toggle(f) => f.toggle(&mut self.cfg),
             Act::Step(f, d) => f.step(&mut self.cfg, d),
-            Act::Swatch(c) => self.cfg.bg_color = c,
             Act::Clear(f) => f.set(&mut self.cfg, String::new()),
             Act::Choice(f) => {
                 // ArkImage's own dropdown (settings::Drop), so an option can describe itself
@@ -4354,6 +4413,7 @@ impl App {
                 if f.editable(&self.cfg) {
                     let start = f.plain(&self.cfg);
                     self.num_edit_orig = Some(f.spec(&self.cfg).0);
+                    self.num_fresh = matches!(f, settings::NumF::Hex | settings::NumF::Hue | settings::NumF::Sat | settings::NumF::Bri);
                     if let Some(s) = &mut self.settings {
                         s.num_edit = Some((f, start));
                     }
@@ -5111,7 +5171,7 @@ impl App {
             Place::Exact(s) => (None, Some(s.clone())),
         };
         let mut attrs = Window::default_attributes()
-            .with_title("ArkImage")
+            .with_title(crate::config::app_title())
             .with_inner_size(LogicalSize::new(1280.0, 860.0))
             .with_decorations(false)
             .with_window_icon(crate::icon::window_icon())

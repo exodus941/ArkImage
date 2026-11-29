@@ -530,19 +530,40 @@ pub(super) fn draw(c: &mut Canvas, t: Option<&mut Text>, cfg: &Config, st: &Draw
                 }
                 y += d(CARD_H + CARD_GAP);
             }
-            Ctl::Swatches(label) => {
+            Ctl::Colour(label) => {
+                // as ArkVid's subtitle colour: preview box, hex field, then H, S and B fields
                 card(c, y);
                 text(c, t, Face::Regular, x0 + d(CARD_PAD), mid, label.trim_end_matches(':'), body, SLATE200);
-                let n = SWATCHES.len() as f32;
-                let mut sx = right - (n * d(20.0) + (n - 1.0) * d(8.0));
-                let sy = (mid - d(10.0)).round();
-                for col in SWATCHES {
-                    boxed(c, sx, sy, d(20.0), d(20.0), d(4.0), col, u::SLATE600, sf);
-                    if cfg.bg_color == col {
-                        c.stroke_rrect(sx - d(4.0), sy - d(4.0), d(28.0), d(28.0), d(8.0), d(2.0), ACCENT, 1.0);
+                let fy = ctrl_y(mid);
+                let fields = [(NumF::Hex, d(96.0)), (NumF::Hue, d(72.0)), (NumF::Sat, d(72.0)), (NumF::Bri, d(72.0))];
+                let unit_w = |f: NumF| match f {
+                    NumF::Hue => "H",
+                    NumF::Sat => "S",
+                    NumF::Bri => "B",
+                    _ => "",
+                };
+                let total: f32 = d(CTRL_H) + fields.iter().map(|(_, w)| d(8.0) + *w).sum::<f32>();
+                let mut fx = right - total;
+                boxed(c, fx, fy, d(CTRL_H), d(CTRL_H), d(4.0), cfg.bg_color, LINE, sf);
+                fx += d(CTRL_H) + d(8.0);
+                for (f, fw) in fields {
+                    let typing = st.num_edit.filter(|(g, _)| *g == f).map(|(_, s)| s);
+                    let edge = lerp(LINE, ACCENT, if typing.is_some() { 1.0 } else { st.amt(Act::NumEdit(f)) });
+                    boxed(c, fx, fy, fw, d(CTRL_H), d(4.0), INPUT, edge, sf);
+                    // the channel letter at the field's right, as ArkVid's unit
+                    let tag = unit_w(f);
+                    if !tag.is_empty() {
+                        let lw = u::width(t, Face::Regular, tag, body.0);
+                        text(c, t, Face::Regular, fx + fw - d(12.0) - lw, mid, tag, body, SLATE500);
                     }
-                    hit(sx, sy, sx + d(20.0), sy + d(20.0), Act::Swatch(col));
-                    sx += d(28.0);
+                    if let Some(s) = typing {
+                        let tw = text(c, t, Face::Mono, fx + d(12.0), mid, s, body, SLATE100);
+                        caret(c, fx + d(13.0) + tw, mid, sf);
+                    } else {
+                        text(c, t, Face::Mono, fx + d(12.0), mid, &f.show(cfg), body, SLATE200);
+                    }
+                    hit(fx, fy, fx + fw, fy + d(CTRL_H), Act::NumEdit(f));
+                    fx += fw + d(8.0);
                 }
                 y += d(CARD_H + CARD_GAP);
             }
