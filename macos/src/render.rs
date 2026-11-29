@@ -90,7 +90,7 @@ pub fn hole_with_class(p: u32, class: u32) -> u32 {
 
 /// Premultiplied (r, g, b, a) of a plain or hole pixel, 0-255 floats.
 #[inline]
-fn pm(p: u32) -> [f32; 4] {
+pub(crate) fn pm(p: u32) -> [f32; 4] {
     if is_hole(p) {
         let c = p >> 8 & 0xFFFF;
         let r = ((c >> 11) & 31) as f32 * 255.0 / 31.0;
@@ -103,7 +103,7 @@ fn pm(p: u32) -> [f32; 4] {
 }
 
 #[inline]
-fn from_pm(v: [f32; 4], class: u32) -> u32 {
+pub(crate) fn from_pm(v: [f32; 4], class: u32) -> u32 {
     let a = v[3].round().clamp(0.0, 255.0) as u32;
     let q = |x: f32| x.round().clamp(0.0, 255.0) as u32;
     if a >= 255 {
