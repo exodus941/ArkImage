@@ -625,3 +625,39 @@ fn alert_choice(title: &str, text: &str, yes: &str, no: &str) -> bool {
         r == 1000
     }
 }
+
+/// While Settings is the active window, pinches over the image reach the image window but
+/// not winit's view in it, so they did nothing: hand them to the content view, which
+/// turns them into PinchGesture. With ARKIMAGE_TRACE set, every pinch is
+/// traced with its window.
+pub fn route_pinches() {
+    // NSEventMaskMagnify = 1 << 30
+    let block = block2::RcBlock::new(|ev: *mut AnyObject| -> *mut AnyObject {
+        unsafe {
+            let m: f64 = msg_send![ev, magnification];
+            let win: *mut AnyObject = msg_send![ev, window];
+            let key: bool = !win.is_null() && msg_send![win, isKeyWindow];
+            // only while our Settings window is the active one; a local monitor sees only
+            // this app's events, and nothing else is rerouted
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let kw: *mut AnyObject = msg_send![app, keyWindow];
+            let settings = !kw.is_null() && {
+                let t: *mut NSString = msg_send![kw, title];
+                !t.is_null() && (*t).to_string() == "Settings"
+            };
+            crate::trace(&format!("appkit pinch {m:.3}, key window {key}, settings active {settings}"));
+            if !win.is_null() && !key && settings {
+                let view: *mut AnyObject = msg_send![win, contentView];
+                if !view.is_null() {
+                    let _: () = msg_send![view, magnifyWithEvent: ev];
+                    return std::ptr::null_mut();
+                }
+            }
+        }
+        ev
+    });
+    unsafe {
+        let _: *mut AnyObject = msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: 1u64 << 30, handler: &*block];
+    }
+    std::mem::forget(block);
+}

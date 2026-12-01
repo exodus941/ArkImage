@@ -49,6 +49,19 @@ pub(super) struct DrawState<'a> {
     pub fx: &'a [(Act, f32)],
     pub capturing: Option<usize>,
     pub renaming: bool,
+    pub ab_on: [bool; 3],
+    pub ab_held: Option<u8>,
+    pub ab_tips: &'a [String; 3],
+    pub ab_caption: &'a str,
+    /// The cursor, physical px: tooltips sit beside it.
+    pub cursor: (f32, f32),
+    /// The settings when the dialog opened: a changed value box offers undo to them.
+    pub snapshot: &'a Config,
+    /// Set while drawing: the compare tooltip to draw last (button, fade).
+    pub ab_tip: std::cell::Cell<Option<(usize, f32)>>,
+    pub rename_fresh: bool,
+    pub preset_first: usize,
+    pub preset_fit: usize,
     pub num_edit: Option<(NumF, &'a str)>,
     pub scroll: f32,
     /// Version row: (now, before, fade 0-1, seconds since the change).
@@ -151,23 +164,36 @@ fn wrap(t: &mut Text, s: &str, px: f32, room: f32) -> Vec<String> {
 /// The whole status text over its cut version, while hovered: the bottom bar's tooltip
 /// style (12 px text, 8 px padding, radius 8, #101010 at 92%), wrapped to the status
 /// width, its bottom edge 8 px above the status text.
-fn status_tip(c: &mut Canvas, t: &mut Text, sf: f32, cut: &Cut, a: f32) {
+fn status_tip(c: &mut Canvas, t: &mut Text, sf: f32, cut: &Cut, a: f32, cursor: (f32, f32)) {
     if a <= 0.0 {
         return;
     }
     let d = |v: f32| v * sf;
     let small = (d(SMALL.0), d(SMALL.1));
-    let (x0, y0, x1, _) = cut.rect;
+    let (x0, _, x1, _) = cut.rect;
     let pad = d(8.0);
     let lines = wrap(t, &cut.full, small.0, x1 - x0 - 2.0 * pad);
     let w = lines.iter().map(|l| u::width(t, Face::Regular, l, small.0)).fold(0.0, f32::max) + 2.0 * pad;
     let h = lines.len() as f32 * small.1 + 2.0 * pad;
-    let (x, y) = (x0.round(), (y0 - d(8.0) - h).round());
+    let (x, y) = u::tip_spot(cursor.0, cursor.1, w.round(), h.round(), c.w as f32, c.h as f32, sf);
     c.fill_rrect(x, y, w.round(), h.round(), d(8.0), 0x101010, 0.92 * a);
     let col = lerp(0x101010, 0xF0F0F0, a);
     for (i, l) in lines.iter().enumerate() {
         text(c, t, Face::Regular, x + pad, y + pad + (i as f32 + 0.5) * small.1, l, small, col);
     }
+}
+
+/// The preset list box's height: New Preset and 12 px at the page top (4 px under the
+/// header), then the list down to 16 px above the footer; at least one row. Physical px.
+fn preset_list_h(cw: f32, ch: f32, sf: f32) -> f32 {
+    let (_, _, _, ph) = panel_rect(cw, ch, sf);
+    let d = |v: f32| v * sf;
+    (ph - d(HEAD_H) - d(FOOT_H) - d(4.0) - d(16.0) - d(CTRL_H + 12.0)).max(d(2.0 * 4.0 + PRESET_ROW))
+}
+
+/// How many preset rows fit in the list at this window size.
+pub(super) fn preset_fit(cw: f32, ch: f32, sf: f32) -> usize {
+    (((preset_list_h(cw, ch, sf) - 8.0 * sf) / (PRESET_ROW * sf)).floor() as usize).max(1)
 }
 
 /// The page panel's rectangle (x, y, w, h), physical px.
@@ -215,7 +241,7 @@ const DROP_PAD: f32 = 4.0;
 const DROP_TIP_W: f32 = 240.0;
 
 /// Draws the open dropdown; true while a tooltip still fades.
-pub(super) fn dropdown(c: &mut Canvas, t: &mut Text, cfg: &Config, dr: &mut super::Drop, sf: f32) -> bool {
+pub(super) fn dropdown(c: &mut Canvas, t: &mut Text, cfg: &Config, dr: &mut super::Drop, sf: f32, cursor: (f32, f32)) -> bool {
     let d = |v: f32| v * sf;
     let opts = dr.f.options(cfg);
     let cur = dr.f.get(cfg) as usize;
@@ -274,12 +300,12 @@ pub(super) fn dropdown(c: &mut Canvas, t: &mut Text, cfg: &Config, dr: &mut supe
     }
     // tooltips fade over DROP_FADE: the one leaving out, the one arriving in
     let k = (dr.hover_at.elapsed().as_secs_f32() / DROP_FADE).min(1.0);
-    let row_y = |i: usize| dr.rows.iter().find(|r| r.0 == i).map(|r| r.2);
-    if let Some((i, ry)) = dr.old.and_then(|i| row_y(i).map(|ry| (i, ry))) {
-        drop_tip(c, t, dr.f, &opts[i], i, ry, (x, w), 1.0 - k, sf);
+    let shown = |i: usize| dr.rows.iter().any(|r| r.0 == i);
+    if let Some(i) = dr.old.filter(|&i| shown(i)) {
+        drop_tip(c, t, dr.f, &opts[i], i, cursor, 1.0 - k, sf);
     }
-    if let Some((i, ry)) = tip_row {
-        drop_tip(c, t, dr.f, &opts[i], i, ry, (x, w), k, sf);
+    if let Some((i, _)) = tip_row {
+        drop_tip(c, t, dr.f, &opts[i], i, cursor, k, sf);
     }
     k < 1.0
 }
@@ -289,22 +315,19 @@ const DROP_FADE: f32 = 0.125;
 
 /// One option's description beside the list (`list` = its x and width), at `a` opacity:
 /// drawn whole, then mixed with the pixels it covered, so the text fades with the box.
-fn drop_tip(c: &mut Canvas, t: &mut Text, f: ChoiceF, name: &str, i: usize, ry: f32, list: (f32, f32), a: f32, sf: f32) {
+fn drop_tip(c: &mut Canvas, t: &mut Text, f: ChoiceF, name: &str, i: usize, cursor: (f32, f32), a: f32, sf: f32) {
     let Some(info) = f.info(i) else { return };
     if a <= 0.0 {
         return;
     }
     let d = |v: f32| v * sf;
-    let (x, w) = list;
-    let (edge, ch) = (d(16.0), c.h as f32);
     let small = (d(SMALL.0), d(SMALL.1));
     let tw = d(DROP_TIP_W);
     let tpad = d(8.0);
     let mut lines = vec![name.to_string()];
     lines.extend(wrap(t, info, small.0, tw - 2.0 * tpad));
     let th = (lines.len() as f32 * small.1 + 2.0 * tpad).round();
-    let tx = (if x - d(8.0) - tw >= edge { x - d(8.0) - tw } else { x + w + d(8.0) }).round();
-    let ty = ry.min(ch - edge - th).max(edge).round();
+    let (tx, ty) = u::tip_spot(cursor.0, cursor.1, tw, th, c.w as f32, c.h as f32, sf);
     let (x0, y0) = (tx.max(0.0) as usize, ty.max(0.0) as usize);
     let (x1, y1) = (((tx + tw).ceil() as usize).min(c.w), ((ty + th).ceil() as usize).min(c.h));
     let under: Vec<u32> = (y0..y1).flat_map(|yy| c.buf[yy * c.w + x0..yy * c.w + x1].to_vec()).collect();
@@ -397,8 +420,7 @@ fn button_icon(label: &str) -> Option<Icon> {
         "Check for Updates" => Icon::Refresh,
         "Cancel" => Icon::Close,
         "OK" => Icon::Check,
-        "New (copy of this preset)" => Icon::CopyPlus,
-        "Delete" => Icon::Trash,
+        "New Preset" => Icon::Plus,
         "Browse…" => Icon::FolderOpen,
         "Clear" => Icon::Eraser,
         "Open" => Icon::FileText,
@@ -438,6 +460,261 @@ fn button(c: &mut Canvas, t: &mut Text, x: f32, mid: f32, w: f32, sf: f32, label
         lx += d(BTN_ICON + BTN_ICON_GAP);
     }
     text(c, t, Face::Medium, lx, mid, label, (d(BODY.0), d(BODY.1)), col);
+}
+
+/// The preset list's width, and the gap between it and the field cards.
+const LIST_W: f32 = 216.0;
+/// The line over the hold-to-compare buttons.
+const AB_W: f32 = 112.0;
+const AB_CAPTION: &str = "Hold to see the image with:";
+const LIST_GAP: f32 = 12.0;
+/// A field card's label column; the slider fills the room between it and the value box.
+const FIELD_LABEL_W: f32 = 120.0;
+const FIELD_VALUE_W: f32 = 96.0;
+/// Slider: a 4 px track, a 16 px handle that stays inside the track at both ends.
+const SLIDER_TRACK: f32 = 4.0;
+const SLIDER_KNOB: f32 = 16.0;
+/// List row fills: selected, and hovered.
+const ROW_SEL: u32 = 0x3A3F45;
+const ROW_HOVER: u32 = 0x353A40;
+
+/// Slider for a preset field: the fill and the handle at the value's place in its range.
+fn slider(c: &mut Canvas, x: f32, mid: f32, w: f32, sf: f32, frac: f32, on: bool, hover: f32) {
+    let d = |v: f32| v * sf;
+    let th = d(SLIDER_TRACK).round().max(1.0);
+    let ty = (mid - th / 2.0).round();
+    c.fill_rrect(x, ty, w, th, th / 2.0, if on { 0x4A4F55 } else { 0x3A3F45 }, 1.0);
+    let k = d(SLIDER_KNOB);
+    // the handle's centre runs from x + k/2 to x + w - k/2, so it never passes the track
+    let kx = x + k / 2.0 + (w - k) * frac.clamp(0.0, 1.0);
+    if kx > x {
+        c.fill_rrect(x, ty, (kx - x).max(th), th, th / 2.0, if on { lerp(PRIMARY, PRIMARY_HOVER, hover) } else { u::SLATE600 }, 1.0);
+    }
+    let kr = k / 2.0;
+    let col = if on { lerp(0xE6E9ED, 0xFFFFFF, hover) } else { SLATE500 };
+    c.sdf((kx - kr - 2.0, mid - kr - 2.0, kx + kr + 2.0, mid + kr + 2.0), col, 1.0, |px, py| sd_circle(px, py, kx, mid, kr));
+}
+
+/// The Filters page: the preset list (New Preset under it) on the left, the selected
+/// preset's six field cards on the right. Returns the y below it.
+fn preset_editor(c: &mut Canvas, t: &mut Text, cfg: &Config, st: &DrawState, sf: f32, x0: f32, y: f32, card_w: f32, hit: &mut dyn FnMut(f32, f32, f32, f32, Act)) -> f32 {
+    let d = |v: f32| v * sf;
+    let body = (d(BODY.0), d(BODY.1));
+    let small = (d(SMALL.0), d(SMALL.1));
+    let locked = preset_locked(cfg);
+    let presets = crate::filters::all(&cfg.filter_presets);
+    let sel = cfg.filter as usize;
+
+    // ---- field cards ----
+    let ex = x0 + d(LIST_W + LIST_GAP);
+    let ew = card_w - d(LIST_W + LIST_GAP);
+    let eright = ex + ew - d(CARD_PAD);
+    let mut fy = y;
+    let rows: [(&str, Option<NumF>); 6] = [
+        ("Kernel", None),
+        ("Halo prevention", Some(NumF::Halo)),
+        ("Sharpening", Some(NumF::Amount)),
+        ("Radius", Some(NumF::Radius)),
+        ("Threshold", Some(NumF::Threshold)),
+        ("Grain smoothing", Some(NumF::Grain)),
+    ];
+    for (label, f) in rows {
+        let mid = fy + d(CARD_H) / 2.0;
+        boxed(c, ex, fy, ew, d(CARD_H), d(4.0), PANEL2, LINE, sf);
+        text(c, t, Face::Regular, ex + d(CARD_PAD), mid, label, body, if locked { SLATE400 } else { SLATE200 });
+        let cy = (mid - d(CTRL_H) / 2.0).round();
+        let lx = ex + d(CARD_PAD + FIELD_LABEL_W);
+        match f {
+            None => {
+                let k = ChoiceF::Kernel;
+                let on = k.editable(cfg);
+                let cur = k.options(cfg).get(k.get(cfg) as usize).cloned().unwrap_or_default();
+                combo(c, t, lx, mid, eright - lx, sf, &cur, on, if on { st.amt(Act::Choice(k)) } else { 0.0 });
+                if on {
+                    hit(lx, cy, eright, cy + d(CTRL_H), Act::Choice(k));
+                }
+            }
+            Some(f) => {
+                let on = f.editable(cfg);
+                let vx = eright - d(FIELD_VALUE_W);
+                // slider between the label column and the value box, 12 px from the box
+                let sw = vx - d(12.0) - lx;
+                let (v, _, lo, hi, _) = f.spec(cfg);
+                let frac = if hi > lo { (v - lo) as f32 / (hi - lo) as f32 } else { 0.0 };
+                slider(c, lx, mid, sw, sf, frac, on, if on { st.amt(Act::Slide(f)) } else { 0.0 });
+                if on {
+                    hit(lx, cy, lx + sw, cy + d(CTRL_H), Act::Slide(f));
+                }
+                let typing = st.num_edit.filter(|(g, _)| *g == f).map(|(_, s)| s);
+                let edge = lerp(LINE, ACCENT, if typing.is_some() { 1.0 } else if on { st.amt(Act::NumEdit(f)) } else { 0.0 });
+                boxed(c, vx, cy, d(FIELD_VALUE_W), d(CTRL_H), d(4.0), if on { INPUT } else { PANEL }, edge, sf);
+                // a changed value shows an undo button inside the box's right end on hover,
+                // as ArkVid's subtitle fields: 24 px wide, 4 px in, over the unit
+                let undo = Act::NumUndo(f);
+                let hov = st.amt(Act::NumEdit(f)).max(st.amt(undo));
+                let can_undo = on && typing.is_none() && undo_value(f, cfg, st.snapshot).is_some() && hov > 0.0;
+                if let Some(s) = typing {
+                    let tw = text(c, t, Face::Mono, vx + d(12.0), mid, s, body, SLATE100);
+                    caret(c, vx + d(13.0) + tw, mid, sf);
+                } else {
+                    let shown = f.show(cfg);
+                    // the unit gives way to the undo button
+                    let shown = if can_undo { shown.split(' ').next().unwrap_or("").to_string() } else { shown };
+                    text(c, t, Face::Mono, vx + d(12.0), mid, &shown, body, if on { SLATE200 } else { SLATE500 });
+                }
+                if on {
+                    hit(vx, cy, eright, cy + d(CTRL_H), Act::NumEdit(f));
+                }
+                if can_undo {
+                    let (ux, uy, uw, uh) = (eright - d(28.0), cy + d(4.0), d(24.0), d(CTRL_H - 8.0));
+                    let ua = st.amt(undo);
+                    if ua > 0.0 {
+                        c.fill_rrect(ux, uy, uw, uh, d(4.0), PANEL2, ua);
+                    }
+                    crate::icons::draw(c, Icon::Undo, ux + uw / 2.0, uy + uh / 2.0, d(16.0), lerp(SLATE300, SLATE100, ua));
+                    // after the box's own target, so it wins the click
+                    hit(ux, uy, ux + uw, uy + uh, undo);
+                }
+            }
+        }
+        fy += d(CARD_H + CARD_GAP);
+    }
+    // hold-to-compare: a caption (what is shown, while held), then three buttons across
+    // the fields' width, 12 px apart, then the help
+    let mut ny = fy - d(CARD_GAP) + d(12.0);
+    let held_caption = st.ab_held.is_some() && !st.ab_caption.is_empty();
+    let cap = if held_caption { st.ab_caption } else { AB_CAPTION };
+    // one line at the fields' width; a longer one ends in "…"
+    let room = ew - d(8.0);
+    let mut cap = cap.to_string();
+    if u::width(t, Face::Regular, &cap, small.0) > room {
+        while cap.chars().count() > 2 && u::width(t, Face::Regular, &format!("{cap}…"), small.0) > room {
+            cap.pop();
+        }
+        cap.push('…');
+    }
+    text(c, t, Face::Regular, ex + d(4.0), ny + small.1 / 2.0, &cap, small, if held_caption { SLATE200 } else { SLATE500 });
+    ny += small.1 + d(8.0);
+    // 3 x 112 + 2 x 12 = 360: the fields' width
+    let bw = d(AB_W);
+    let mut tip = None;
+    for (i, label) in AB_LABELS.iter().enumerate() {
+        let bx = ex + (bw + d(12.0)) * i as f32;
+        let mid = ny + d(CTRL_H) / 2.0;
+        let on = st.ab_on[i];
+        let held = st.ab_held == Some(i as u8);
+        let a = Act::AbHold(i as u8);
+        button(c, t, bx, mid, bw, sf, label, held, on, if on { st.amt(a) } else { 0.0 });
+        // an off button still takes the hover, so its tooltip says why it is off
+        hit(bx, ny, bx + bw, ny + d(CTRL_H), a);
+        if !held && st.amt(a) > 0.0 {
+            tip = Some((i, st.amt(a)));
+        }
+    }
+    ny += d(CTRL_H) + d(12.0);
+    for n in PRESET_NOTES {
+        text(c, t, Face::Regular, ex + d(4.0), ny + small.1 / 2.0, n, small, SLATE500);
+        ny += small.1;
+    }
+    ny += d(8.0);
+    let fields_h = ny - d(8.0) - y;
+
+    // ---- New Preset, then the list 12 px under it ----
+    let lw = d(LIST_W);
+    button(c, t, x0, y + d(CTRL_H) / 2.0, lw, sf, "New Preset", false, true, st.amt(Act::PresetNew));
+    hit(x0, y, x0 + lw, y + d(CTRL_H), Act::PresetNew);
+    let top = y;
+    let y = y + d(CTRL_H + 12.0);
+    let list = preset_rows(cfg);
+    let pad = d(4.0);
+    let row = d(PRESET_ROW);
+    let fit = st.preset_fit;
+    let scrolls = list.len() > fit;
+    let shown = list.len().min(fit);
+    let first = if scrolls { st.preset_first.min(list.len() - fit) } else { 0 };
+    // the list box takes the page's height, whatever it holds
+    let lh = preset_list_h(c.w as f32, c.h as f32, sf);
+    boxed(c, x0, y, lw, lh, d(4.0), INPUT, LINE, sf);
+    hit(x0, y, x0 + lw, y + lh, Act::PresetList);
+    let icon = d(16.0);
+    for (k, r) in list.iter().skip(first).take(shown).enumerate() {
+        let ry = y + pad + row * k as f32;
+        let mid = ry + row / 2.0;
+        let (rx0, rx1) = (x0 + pad, x0 + lw - pad - if scrolls { d(4.0) } else { 0.0 });
+        match *r {
+            PresetRow::Header(h) => {
+                text(c, t, Face::Medium, rx0 + d(8.0), mid + d(2.0), h, small, SLATE500);
+            }
+            PresetRow::Preset(i) => {
+                let builtin = crate::filters::is_builtin(i as u8);
+                let act = Act::PresetSelect(i);
+                let (clone, del) = (Act::PresetClone(i), Act::PresetDelete(i));
+                let hov = st.amt(act).max(st.amt(clone)).max(st.amt(del));
+                if i == sel {
+                    c.fill_rrect(rx0, ry, rx1 - rx0, row, d(4.0), ROW_SEL, 1.0);
+                } else if hov > 0.0 {
+                    c.fill_rrect(rx0, ry, rx1 - rx0, row, d(4.0), lerp(INPUT, ROW_HOVER, hov), 1.0);
+                }
+                hit(rx0, ry, rx1, ry + row, act);
+                // icons at the right: clone (and delete for your own) on hover or selection;
+                // a built-in at rest shows its lock
+                let show = i == sel || hov > 0.0;
+                let mut ix = rx1 - d(8.0) - icon / 2.0;
+                let mut room = rx1 - rx0 - d(16.0);
+                if show {
+                    if !builtin {
+                        let col = lerp(SLATE400, SLATE100, st.amt(del));
+                        crate::icons::draw(c, Icon::Trash, ix, mid, icon, col);
+                        hit(ix - icon / 2.0 - d(4.0), ry, ix + icon / 2.0 + d(4.0), ry + row, del);
+                        ix -= icon + d(8.0);
+                        room -= icon + d(8.0);
+                    }
+                    let col = lerp(SLATE400, SLATE100, st.amt(clone));
+                    crate::icons::draw(c, Icon::Copy, ix, mid, icon, col);
+                    hit(ix - icon / 2.0 - d(4.0), ry, ix + icon / 2.0 + d(4.0), ry + row, clone);
+                    room -= icon + d(8.0);
+                } else if builtin {
+                    crate::icons::draw(c, Icon::Lock, ix, mid, icon, SLATE500);
+                    room -= icon + d(8.0);
+                }
+                let name = &presets[i].name;
+                let renaming = st.renaming && i == sel && !builtin;
+                let mut s = name.clone();
+                if !renaming && u::width(t, Face::Regular, &s, body.0) > room {
+                    while s.chars().count() > 2 && u::width(t, Face::Regular, &format!("{s}…"), body.0) > room {
+                        s.pop();
+                    }
+                    s.push('…');
+                }
+                let tx = rx0 + d(8.0);
+                if renaming {
+                    // the name being typed: an accent edge; all of it selected until the first key
+                    boxed(c, rx0, ry, rx1 - rx0, row, d(4.0), ROW_SEL, ACCENT, sf);
+                    let tw = u::width(t, Face::Regular, &s, body.0);
+                    if st.rename_fresh && !s.is_empty() {
+                        c.fill_rrect(tx - d(2.0), mid - d(10.0), tw + d(4.0), d(20.0), d(2.0), PRIMARY, 1.0);
+                    }
+                    text(c, t, Face::Regular, tx, mid, &s, body, if st.rename_fresh { 0xFFFFFF } else { SLATE100 });
+                    if !st.rename_fresh {
+                        caret(c, tx + tw + d(1.0), mid, sf);
+                    }
+                } else {
+                    text(c, t, Face::Regular, tx, mid, &s, body, if i == sel { SLATE100 } else { SLATE200 });
+                }
+            }
+        }
+    }
+    // more above or below: a 2 px bar on the list's inner edge, as in the dropdown
+    if scrolls {
+        let track = lh - 2.0 * pad;
+        let bh = (track * fit as f32 / list.len() as f32).max(d(16.0));
+        let by = y + pad + (track - bh) * first as f32 / (list.len() - fit) as f32;
+        c.rect_alpha((x0 + lw - pad - d(2.0)).round() as i32, by.round() as i32, d(2.0).round().max(1.0) as i32, bh.round() as i32, u::SLATE600, 255);
+    }
+    let list_h = y + lh - top;
+    // the tooltip is drawn last of all (see draw): before the list, the list hid it
+    st.ab_tip.set(tip);
+    top + fields_h.max(list_h) + d(CARD_GAP)
 }
 
 /// Draw the dialog; returns how far the page can scroll (design px).
@@ -637,43 +914,12 @@ pub(super) fn draw(c: &mut Canvas, t: Option<&mut Text>, cfg: &Config, st: &Draw
                 if let Some(cut) = &cut {
                     let (a0, b0, a1, b1) = cut.rect;
                     hit(a0, b0, a1, b1, Act::StatusTip);
-                    status_tip(c, t, sf, cut, st.amt(Act::StatusTip));
+                    status_tip(c, t, sf, cut, st.amt(Act::StatusTip), st.cursor);
                 }
                 y += d(CARD_H + CARD_GAP);
             }
-            Ctl::Buttons(l1, a1, l2, a2) => {
-                card(c, y);
-                text(c, t, Face::Regular, x0 + d(CARD_PAD), mid, "Manage presets", body, SLATE200);
-                let (w1, w2) = (button_w(t, sf, l1), button_w(t, sf, l2));
-                let x2 = right - w2;
-                let x1 = x2 - d(8.0) - w1;
-                let fy = ctrl_y(mid);
-                button(c, t, x1, mid, w1, sf, l1, false, true, st.amt(a1));
-                hit(x1, fy, x1 + w1, fy + d(CTRL_H), a1);
-                let on = !preset_locked(cfg);
-                button(c, t, x2, mid, w2, sf, l2, false, on, if on { st.amt(a2) } else { 0.0 });
-                if on {
-                    hit(x2, fy, x2 + w2, fy + d(CTRL_H), a2);
-                }
-                y += d(CARD_H + CARD_GAP);
-            }
-            Ctl::PresetName => {
-                card(c, y);
-                text(c, t, Face::Regular, x0 + d(CARD_PAD), mid, "Name", body, SLATE200);
-                let on = !preset_locked(cfg);
-                let bx = right - d(COMBO_W);
-                let fy = ctrl_y(mid);
-                let edge = lerp(LINE, ACCENT, if st.renaming { 1.0 } else if on { st.amt(Act::PresetRename) } else { 0.0 });
-                boxed(c, bx, fy, d(COMBO_W), d(CTRL_H), d(4.0), if on { INPUT } else { PANEL }, edge, sf);
-                let name = crate::filters::get(&cfg.filter_presets, cfg.filter).name;
-                let tw = text(c, t, Face::Regular, bx + d(12.0), mid, &name, body, if on { SLATE200 } else { SLATE500 });
-                if st.renaming {
-                    caret(c, bx + d(13.0) + tw, mid, sf);
-                }
-                if on {
-                    hit(bx, fy, bx + d(COMBO_W), fy + d(CTRL_H), Act::PresetRename);
-                }
-                y += d(CARD_H + CARD_GAP);
+            Ctl::PresetEditor => {
+                y = preset_editor(c, t, cfg, st, sf, x0, y, card_w, &mut hit);
             }
             Ctl::KeyHeader => {
                 let m = y + d(4.0) + small.1 / 2.0;
@@ -766,5 +1012,38 @@ pub(super) fn draw(c: &mut Canvas, t: Option<&mut Text>, cfg: &Config, st: &Draw
         text(c, t, if sel { Face::Medium } else { Face::Regular }, x + d(16.0), y + h / 2.0, name, body, if sel { SLATE100 } else { SLATE300 });
         hits.push(Hit { x0: x, y0: y, x1: x + w, y1: y + h, act: Act::Tab(i) });
     }
+    // tooltips over everything: header, footer and the preset list
+    if let Some((i, a)) = st.ab_tip.get() {
+        ab_tip(c, t, st, sf, i, a);
+    }
     scroll_max
 }
+
+/// A compare button's tooltip, beside the cursor. Opaque with a LINE edge, as the
+/// dropdown's (at 92% the caption under it showed through); the fade mixes the whole box
+/// with what it covers.
+fn ab_tip(c: &mut Canvas, t: &mut Text, st: &DrawState, sf: f32, i: usize, a: f32) {
+    let d = |v: f32| v * sf;
+    let small = (d(SMALL.0), d(SMALL.1));
+    let pad = d(8.0);
+    let s = &st.ab_tips[i];
+    let w = (u::width(t, Face::Regular, s, small.0) + 2.0 * pad).round();
+    let h = (small.1 + 2.0 * pad).round();
+    let (x, y) = u::tip_spot(st.cursor.0, st.cursor.1, w, h, c.w as f32, c.h as f32, sf);
+    let (x0, y0) = (x.max(0.0) as usize, y.max(0.0) as usize);
+    let (x1, y1) = (((x + w).ceil() as usize).min(c.w), ((y + h).ceil() as usize).min(c.h));
+    let under: Vec<u32> = (y0..y1).flat_map(|yy| c.buf[yy * c.w + x0..yy * c.w + x1].to_vec()).collect();
+    boxed(c, x, y, w, h, d(8.0), 0x101010, LINE, sf);
+    text(c, t, Face::Regular, x + pad, y + pad + small.1 / 2.0, s, small, SLATE200);
+    if a < 1.0 {
+        let m = (a * 255.0) as u32;
+        let rw = x1 - x0;
+        for yy in y0..y1 {
+            for xx in x0..x1 {
+                let p = &mut c.buf[yy * c.w + xx];
+                *p = crate::render::mix(under[(yy - y0) * rw + xx - x0], *p, m);
+            }
+        }
+    }
+}
+

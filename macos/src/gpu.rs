@@ -48,6 +48,7 @@ pub struct Gpu {
     resample_pl: wgpu::RenderPipeline,
     sharp_h_pl: wgpu::RenderPipeline,
     sharp_v_pl: wgpu::RenderPipeline,
+    grain_pl: wgpu::RenderPipeline,
     sharp_bgl: wgpu::BindGroupLayout,
     resi_pl: wgpu::RenderPipeline,
     /// res2d's filters (codes 18-21) in one pass, on resi_bgl
@@ -335,9 +336,10 @@ fn resample_i(v: VOut) -> @location(0) vec4<f32> {
         }
     }
     var r = clamp(s >> vec4<u32>(ri.prec), vec4<i32>(0), vec4<i32>(255));
-    // Clamp Ringing: no output past the lowest and highest pixel it reads
-    if (ri.p1 == 1u && size > 0) {
-        r = clamp(r, mn, mx);
+    // Halo prevention: towards the range of the pixels read, by p1 / 1000 (render::halo_mix)
+    if (ri.p1 > 0u && size > 0) {
+        let cl = clamp(r, mn, mx);
+        if (ri.p1 >= 1000u) { r = cl; } else { r = vec4<i32>(round(mix(vec4<f32>(r), vec4<f32>(cl), f32(ri.p1) / 1000.0))); }
     }
     return vec4<f32>(r) / 255.0;
 }
@@ -366,7 +368,8 @@ fn e_exact(o: u32, inn: u32, outn: u32, centred: bool) -> vec2<f32> {
     if (r < 0) { q -= 1; r += den; }
     return vec2<f32>(f32(q), f32(r) / f32(den));
 }
-fn e_luma(p: vec4<f32>) -> f32 { return 0.5 * p.b + p.g + 0.5 * p.r; }
+// res2d::luma: whole 8-bit steps, so equal pixels give equal luma here and there
+fn e_luma(p: vec4<f32>) -> f32 { return dot(round(p.rgb * 255.0), vec3<f32>(1.0, 2.0, 1.0)) * (1.0 / 510.0); }
 fn e_j1(x: f32) -> f32 {
     let ax = abs(x);
     if (ax < 8.0) {
@@ -488,7 +491,8 @@ fn resample2d(v: VOut) -> @location(0) vec4<f32> {
         }
         var vv = vec4<f32>(0.0);
         if (aw != 0.0) { vv = ac / aw; }
-        if (r2.clamp == 1u) { o = clamp(vv, mn, mx); } else { o = clamp(vv, vec4<f32>(0.0), vec4<f32>(1.0)); }
+        if (r2.clamp > 0u) { vv = mix(vv, clamp(vv, mn, mx), f32(r2.clamp) / 1000.0); }
+        o = clamp(vv, vec4<f32>(0.0), vec4<f32>(1.0));
     } else {
         let ex = e_exact(up.x, ud.x, r2.ow, false);
         let ey = e_exact(up.y, ud.y, r2.oh, false);
@@ -525,7 +529,7 @@ fn resample2d(v: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb, round(a * 255.0) / 255.0);
 }
 
-struct S { amount: f32, thr: f32, r: f32, p: f32, k: array<vec4<f32>, 5> };
+struct S { amount: f32, thr: f32, r: f32, p: f32, k: array<vec4<f32>, 6> };
 @group(0) @binding(2) var<uniform> su: S;
 fn kw(i: i32) -> f32 { return su.k[i / 4][i % 4]; }
 
@@ -561,9 +565,39 @@ fn sharp_v(v: VOut) -> @location(0) vec4<f32> {
     var o = c;
     for (var k = 0; k < 3; k++) {
         let dd = c[k] - blur[k];
-        if (abs(dd) > su.thr) { o[k] = clamp(round(c[k] + su.amount * dd), 0.0, 255.0); }
+        // soft threshold, as render::soft_gain
+        var g = 1.0;
+        if (su.thr > 0.0) { g = smoothstep(0.0, 1.0, clamp((abs(dd) - su.thr) / su.thr, 0.0, 1.0)); }
+        if (g > 0.0) { o[k] = clamp(round(c[k] + su.amount * g * dd), 0.0, 255.0); }
     }
     return o / 255.0;
+}
+
+// grain smoothing after sharpening, as render::smooth_grain: an edge-aware 3x3 average
+struct G { k: f32, p0: f32, p1: f32, p2: f32 };
+@group(0) @binding(2) var<uniform> gu: G;
+
+@fragment
+fn grain(v: VOut) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(v.pos.xy));
+    let d = vec2<i32>(textureDimensions(src));
+    let c0 = textureLoad(src, p, 0);
+    let c = c0.rgb * 255.0;
+    var acc = vec3<f32>(0.0);
+    var ws = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let q = textureLoad(src, clamp(p + vec2<i32>(dx, dy), vec2<i32>(0), d - vec2<i32>(1)), 0).rgb * 255.0;
+            let e = q - c;
+            var sp = 0.35;
+            let m = abs(dx) + abs(dy);
+            if (m == 0) { sp = 1.0; } else if (m == 1) { sp = 0.6; }
+            let wt = sp * exp(-dot(e, e) * gu.k);
+            acc += wt * q;
+            ws += wt;
+        }
+    }
+    return vec4<f32>(clamp(round(acc / ws), vec3<f32>(0.0), vec3<f32>(255.0)) / 255.0, c0.a);
 }
 
 // ---- composite: the interface over the layer ----
@@ -754,6 +788,7 @@ impl Gpu {
         let res2_pl = pipe(&resi_bgl, "resample2d", LAYER_FMT);
         let sharp_h_pl = pipe(&tex_bgl, "sharp_h", wgpu::TextureFormat::Rgba32Float);
         let sharp_v_pl = pipe(&sharp_bgl, "sharp_v", LAYER_FMT);
+        let grain_pl = pipe(&tex_bgl, "grain", LAYER_FMT);
         let linear = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -778,6 +813,7 @@ impl Gpu {
             resample_pl,
             sharp_h_pl,
             sharp_v_pl,
+            grain_pl,
             sharp_bgl,
             resi_pl,
             res2_pl,
@@ -1198,6 +1234,10 @@ pub struct Hq {
     pub amount: f32,
     pub sigma: f32,
     pub threshold: u8,
+    /// Halo prevention, 0-1 (used when bit 7 of `kernel` is set).
+    pub halo: f32,
+    /// Grain smoothing strength, 0-100 (0 = off): render::smooth_grain.
+    pub grain: u8,
     /// Where its top-left lands, target px.
     pub x: i64,
     pub y: i64,
@@ -1524,7 +1564,7 @@ impl GpuWin {
                 mapped_at_creation: false,
             });
             g.queue.write_buffer(&sb, 0, &bytes);
-            let clamp = (q.kernel & 0x80 != 0) as u32;
+            let clamp = if q.kernel & 0x80 != 0 { (q.halo.clamp(0.0, 1.0) * 1000.0).round() as u32 } else { 0 };
             let u = g.uniform(&[horiz as u32, precision, lut_at, clamp].iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>());
             let dst = g.texture(w, h, 1, LAYER_FMT, usage);
             let dv = dst.create_view(&Default::default());
@@ -1586,7 +1626,7 @@ impl GpuWin {
             let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_ne_bytes()).collect();
             let sb = g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes.len() as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             g.queue.write_buffer(&sb, 0, &bytes);
-            let clamp = (q.kernel & 0x80 != 0) as u32;
+            let clamp = if q.kernel & 0x80 != 0 { (q.halo.clamp(0.0, 1.0) * 1000.0).round() as u32 } else { 0 };
             let u = g.uniform(&[mode as u32, lut_at, clamp, uw, uh, 0, 0, 0].iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>());
             let dst = g.texture(uw, uh, 1, LAYER_FMT, usage);
             let dv = dst.create_view(&Default::default());
@@ -1614,8 +1654,10 @@ impl GpuWin {
             let mut kv: Vec<f32> = (0..=2 * r).map(|i| (-(i as f32 - r as f32).powi(2) / (2.0 * q.sigma * q.sigma)).exp()).collect();
             let sum: f32 = kv.iter().sum();
             kv.iter_mut().for_each(|v| *v /= sum);
-            kv.resize(20, 0.0);
-            let mut u = vec![q.amount, q.threshold as f32, r.min(9) as f32, 0.0];
+            // 24 taps hold radius 4.00 (sigma 4: half-width ceil(2.5 x 4) = 10, 21 taps); at
+            // 20 a 21-tap kernel was cut and drawn off-centre
+            kv.resize(24, 0.0);
+            let mut u = vec![q.amount, q.threshold as f32, r.min(11) as f32, 0.0];
             u.extend_from_slice(&kv);
             let su = g.uniform(&f32s(&u));
             let tmp = g.texture(uw, uh, 1, wgpu::TextureFormat::Rgba32Float, usage);
@@ -1636,6 +1678,17 @@ impl GpuWin {
             fin
         } else {
             out
+        };
+        let fin = if q.grain > 0 {
+            let s = q.grain as f32;
+            let gu = g.uniform(&f32s(&[1.0 / (2.0 * s * s), 0.0, 0.0, 0.0]));
+            let fv = fin.create_view(&Default::default());
+            let gr = g.texture(uw, uh, 1, LAYER_FMT, usage);
+            let gv = gr.create_view(&Default::default());
+            g.pass(&mut enc, &g.grain_pl, &g.tex_bind(&fv, &gu), &gv);
+            gr
+        } else {
+            fin
         };
         g.queue.submit([enc.finish()]);
         crate::trace(&format!("gpu hq {}x{} kernel {} sharpen {}", q.w, q.h, q.kernel, q.amount));

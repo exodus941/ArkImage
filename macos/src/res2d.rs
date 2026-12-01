@@ -99,8 +99,13 @@ impl Src {
     }
 }
 
+/// EASU's luma, r/2 + g + b/2 (0-2), from whole 8-bit steps: (r + 2g + b) / 510. Whole
+/// steps make equal pixels give equal luma on both paths; the GPU fuses multiply-adds, and
+/// a one-ulp gap between neighbours that should match flipped EASU's edge test (up to 10
+/// levels off on 0.003% of pixels).
 fn luma(p: Px) -> f32 {
-    0.5 * p[2] + p[1] + 0.5 * p[0]
+    let q = |v: f32| (v * 255.0).round();
+    (q(p[0]) + 2.0 * q(p[1]) + q(p[2])) * (1.0 / 510.0)
 }
 
 /// EASU's direction and length from one 2x2 corner: weight `w`, the cross of luma values
@@ -174,7 +179,7 @@ fn easu_px(s: &Src, ix: i32, iy: i32, x: f32, y: f32) -> Px {
 
 /// One EWA LanczosSharp output pixel at source position (px, py); the kernel is widened by
 /// (fx, fy) on each axis when shrinking.
-fn ewa_px(s: &Src, px: f32, py: f32, fx: f32, fy: f32, clamp: bool) -> Px {
+fn ewa_px(s: &Src, px: f32, py: f32, fx: f32, fy: f32, halo: f32) -> Px {
     let (rx, ry) = (EWA_SUPPORT * EWA_BLUR * fx, EWA_SUPPORT * EWA_BLUR * fy);
     let (x0, x1) = ((px - rx).floor() as i32, (px + rx).ceil() as i32);
     let (y0, y1) = ((py - ry).floor() as i32, (py + ry).ceil() as i32);
@@ -199,7 +204,7 @@ fn ewa_px(s: &Src, px: f32, py: f32, fx: f32, fy: f32, clamp: bool) -> Px {
     let mut o = [0.0f32; 4];
     for c in 0..4 {
         let v = if aw != 0.0 { ac[c] / aw } else { 0.0 };
-        o[c] = if clamp { v.clamp(mn[c], mx[c]) } else { v.clamp(0.0, 1.0) };
+        o[c] = if halo > 0.0 { v + (v.clamp(mn[c], mx[c]) - v) * halo } else { v }.clamp(0.0, 1.0);
     }
     o
 }
@@ -237,7 +242,7 @@ fn pixel_px(s: &Src, ix: i32, iy: i32, fx: f32, fy: f32, eagle: bool) -> Px {
 
 /// Resize with code 18-21 (bit 7: Clamp Ringing, used by EWA). `None` when the code is
 /// not one of these.
-pub fn resize(img: &RgbaImage, w: u32, h: u32, code: u8) -> Option<RgbaImage> {
+pub fn resize(img: &RgbaImage, w: u32, h: u32, code: u8, halo: f32) -> Option<RgbaImage> {
     let mode = code & 0x7F;
     if !(18..=21).contains(&mode) {
         return None;
@@ -246,7 +251,7 @@ pub fn resize(img: &RgbaImage, w: u32, h: u32, code: u8) -> Option<RgbaImage> {
     let shrinks = w < sw || h < sh;
     // EASU and the pixel rules only enlarge: a shrink is Area
     if mode != 19 && shrinks {
-        return Some(crate::render::resize_table(img, w, h, 7 | (code & 0x80)));
+        return Some(crate::render::resize_table_h(img, w, h, 7 | (code & 0x80), halo));
     }
     // EWA past 2x reduction: Area to twice the target first
     let pre;
@@ -258,7 +263,7 @@ pub fn resize(img: &RgbaImage, w: u32, h: u32, code: u8) -> Option<RgbaImage> {
     };
     let s = Src::new(img);
     let (sx, sy) = (img.width() as f32 / w as f32, img.height() as f32 / h as f32);
-    let clamp = code & 0x80 != 0;
+    let halo = if code & 0x80 != 0 { halo.clamp(0.0, 1.0) } else { 0.0 };
     let mut out = vec![0u8; w as usize * h as usize * 4];
     let row = w as usize * 4;
     let n = h as usize;
@@ -278,7 +283,7 @@ pub fn resize(img: &RgbaImage, w: u32, h: u32, code: u8) -> Option<RgbaImage> {
                                 let ((ix, fx), (iy, fy)) = (exact(x as u32, iw, w, true), exact(y as u32, ih, h, true));
                                 easu_px(s, ix, iy, fx, fy)
                             }
-                            19 => ewa_px(s, px, py, sx.max(1.0), sy.max(1.0), clamp),
+                            19 => ewa_px(s, px, py, sx.max(1.0), sy.max(1.0), halo),
                             _ => {
                                 let ((ix, fx), (iy, fy)) = (exact(x as u32, iw, w, false), exact(y as u32, ih, h, false));
                                 pixel_px(s, ix, iy, fx, fy, mode == 21)
@@ -313,7 +318,7 @@ mod tests {
     fn ewa_enlarge_time() {
         let img = RgbaImage::from_fn(2400, 1600, |x, y| image::Rgba([(x ^ y) as u8, x as u8, y as u8, 255]));
         let t = std::time::Instant::now();
-        let o = resize(&img, 4080, 2720, 19).unwrap();
+        let o = resize(&img, 4080, 2720, 19, 1.0).unwrap();
         let ms = t.elapsed().as_millis();
         eprintln!("EWA 2400x1600 -> 4080x2720: {ms} ms");
         assert_eq!(o.dimensions(), (4080, 2720));
@@ -326,16 +331,16 @@ mod tests {
     fn modes_enlarge_a_diagonal() {
         let img = RgbaImage::from_fn(16, 16, |x, y| if x > y { image::Rgba([250, 30, 30, 255]) } else { image::Rgba([20, 20, 200, 255]) });
         for mode in [20u8, 21] {
-            let o = resize(&img, 64, 64, mode).unwrap();
+            let o = resize(&img, 64, 64, mode, 1.0).unwrap();
             assert!(o.pixels().all(|p| *p == image::Rgba([250, 30, 30, 255]) || *p == image::Rgba([20, 20, 200, 255])), "mode {mode} made a new colour");
         }
-        let easu = resize(&img, 64, 64, 18).unwrap();
+        let easu = resize(&img, 64, 64, 18, 1.0).unwrap();
         assert!(easu.pixels().all(|p| p[0] >= 20 && p[0] <= 250 && p[2] >= 30 && p[2] <= 200));
-        let ewa = resize(&img, 64, 64, 19).unwrap();
+        let ewa = resize(&img, 64, 64, 19, 1.0).unwrap();
         let mid = ewa.pixels().filter(|p| p[0] > 40 && p[0] < 230).count();
         assert!(mid > 0, "EWA blends the edge");
         // Scale2x smooths the staircase: it differs from nearest
         let near = crate::render::resize(&img, 64, 64, 0);
-        assert_ne!(resize(&img, 64, 64, 20).unwrap().into_raw(), near.into_raw());
+        assert_ne!(resize(&img, 64, 64, 20, 1.0).unwrap().into_raw(), near.into_raw());
     }
 }

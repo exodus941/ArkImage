@@ -69,6 +69,19 @@ pub fn cap_mid(t: &mut Text, face: Face, top: f32, (px, lh): (f32, f32)) -> f32 
     base - cap / 2.0
 }
 
+/// Where a tooltip of `w` x `h` goes beside the cursor (`cx`, `cy`), as in ArkVid: 8 px up
+/// and to the left of the hotspot, so the arrow never covers it; to the right where the
+/// left edge would cut it, below the 32 px arrow where the top edge would; then kept 8 px
+/// inside a `cw` x `ch` window. Physical px.
+pub fn tip_spot(cx: f32, cy: f32, w: f32, h: f32, cw: f32, ch: f32, sf: f32) -> (f32, f32) {
+    let (gap, edge, arrow) = (8.0 * sf, 8.0 * sf, 32.0 * sf);
+    let left = cx - gap - w;
+    let x = if left >= edge || cx + gap + w > cw - edge { left } else { cx + gap };
+    let above = cy - gap - h;
+    let y = if above >= edge { above } else { cy + arrow };
+    (x.clamp(edge, (cw - w - edge).max(edge)).round(), y.clamp(0.0, (ch - h).max(0.0)).round())
+}
+
 pub fn width(t: &mut Text, face: Face, s: &str, px: f32) -> f32 {
     let prev = t.face(face);
     let w = t.width(s, px);
@@ -630,5 +643,24 @@ mod tests {
                 assert_eq!(&fit_middle(&mut t, f, l, bpx, w - 2.0 * d(PAD)), l, "sf {sf}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tip_tests {
+    use super::tip_spot;
+
+    /// Every corner of the window: the tooltip stays 8 px inside it, never cut.
+    #[test]
+    fn tip_stays_inside() {
+        let (cw, ch, sf) = (1760.0, 1264.0, 2.0);
+        let (w, h) = (600.0, 48.0);
+        for (cx, cy) in [(0.0, 0.0), (cw, 0.0), (0.0, ch), (cw, ch), (cw / 2.0, ch / 2.0), (10.0, 600.0), (1750.0, 20.0)] {
+            let (x, y) = tip_spot(cx, cy, w, h, cw, ch, sf);
+            assert!(x >= 16.0 && x + w <= cw - 16.0, "x {x} for cursor {cx},{cy}");
+            assert!(y >= 0.0 && y + h <= ch, "y {y} for cursor {cx},{cy}");
+        }
+        // mid-window: up and to the left of the hotspot, 8 px clear
+        assert_eq!(tip_spot(900.0, 600.0, w, h, cw, ch, sf), (900.0 - 16.0 - w, 600.0 - 16.0 - h));
     }
 }

@@ -214,6 +214,7 @@ fn main() {
     let proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
     mac::hook_open_files(proxy.clone());
+    mac::route_pinches();
     if let Some(l) = listener {
         ipc::serve(l, proxy.clone());
     }
