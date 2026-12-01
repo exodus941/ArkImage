@@ -49,7 +49,7 @@ use std::{
 };
 use winit::event_loop::EventLoop;
 
-static T0: OnceLock<Instant> = OnceLock::new();
+pub static T0: OnceLock<Instant> = OnceLock::new();
 static TRACE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
 
 /// Appends "<ms since start> <msg>" to the file named by ARKIMAGE_TRACE, if set.

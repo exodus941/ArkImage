@@ -661,20 +661,3 @@ pub fn route_pinches() {
     }
     std::mem::forget(block);
 }
-
-/// Fade the whole window to `alpha` (0-1) over `secs`, by Core Animation.
-pub fn fade_window(w: &Window, alpha: f64, secs: f64) {
-    let Some(view) = ns_view(w) else { return };
-    unsafe {
-        let win: *mut AnyObject = msg_send![view, window];
-        if win.is_null() {
-            return;
-        }
-        let _: () = msg_send![class!(NSAnimationContext), beginGrouping];
-        let ctx: *mut AnyObject = msg_send![class!(NSAnimationContext), currentContext];
-        let _: () = msg_send![ctx, setDuration: secs];
-        let anim: *mut AnyObject = msg_send![win, animator];
-        let _: () = msg_send![anim, setAlphaValue: alpha];
-        let _: () = msg_send![class!(NSAnimationContext), endGrouping];
-    }
-}

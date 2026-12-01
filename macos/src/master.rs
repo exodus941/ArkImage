@@ -448,6 +448,9 @@ impl ApplicationHandler<UserEvent> for Master {
         if let Some(w) = self.windows.iter_mut().find(|w| w.owns(id)) {
             w.window_event(el, id, ev);
         }
+        // a pan in one window fades the Settings of whichever window has it open
+        let panning = self.windows.iter().any(|w| w.panning());
+        self.windows.iter_mut().for_each(|w| w.sync_settings_fade(panning));
         self.sync_config();
         self.adopt_lists();
         self.reveal_all();
@@ -561,6 +564,14 @@ impl ApplicationHandler<UserEvent> for Master {
         }
         if !self.windows.is_empty() {
             self.save_session(false);
+        }
+        // a Settings fade steps every 8 ms until it ends
+        let panning = self.windows.iter().any(|w| w.panning());
+        self.windows.iter_mut().for_each(|w| w.sync_settings_fade(panning));
+        let fading = self.windows.iter_mut().fold(false, |f, w| w.step_settings_fade() | f);
+        if fading {
+            let t = Instant::now() + Duration::from_millis(8);
+            dl = Some(dl.map_or(t, |d| d.min(t)));
         }
         // wake at least once a second for the backup and the session file
         let tick = Instant::now() + Duration::from_secs(1);
