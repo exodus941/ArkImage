@@ -430,6 +430,42 @@ const HELP: &[(&str, &str)] = &[
 ];
 
 #[derive(Clone, Copy)]
+/// The on-screen part of an enlarged image, for filtering in screen space: source px
+/// (shown orientation, whole px, 8 px of margin for the kernels) and where its resized
+/// copy lands (target px). None when the whole image fits the 4x / 40 MP limits.
+struct ViewCrop {
+    sx0: f64,
+    sy0: f64,
+    sx1: f64,
+    sy1: f64,
+    x: i64,
+    y: i64,
+    w: u32,
+    h: u32,
+}
+
+fn view_crop(l: &Layout, cw: f64, ch: f64) -> Option<ViewCrop> {
+    if l.z <= 4.0 && l.sw * l.sh <= 40e6 {
+        return None;
+    }
+    let (bw, bh) = ((l.sw / l.z).round(), (l.sh / l.z).round());
+    const M: f64 = 8.0;
+    let sx0 = ((-l.ox).max(0.0) / l.z).floor() - M;
+    let sy0 = ((-l.oy).max(0.0) / l.z).floor() - M;
+    let sx1 = ((cw - l.ox) / l.z).ceil() + M;
+    let sy1 = ((ch - l.oy) / l.z).ceil() + M;
+    let (sx0, sy0, sx1, sy1) = (sx0.max(0.0), sy0.max(0.0), sx1.min(bw), sy1.min(bh));
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return None;
+    }
+    let x = (l.ox + sx0 * l.z).round() as i64;
+    let y = (l.oy + sy0 * l.z).round() as i64;
+    let w = ((l.ox + sx1 * l.z).round() as i64 - x).max(1) as u32;
+    let h = ((l.oy + sy1 * l.z).round() as i64 - y).max(1) as u32;
+    Some(ViewCrop { sx0, sy0, sx1, sy1, x, y, w, h })
+}
+
+#[derive(Clone, Copy)]
 struct Layout {
     z: f64,
     ox: f64,
@@ -748,6 +784,8 @@ pub struct App {
     hsb_drag: Option<(settings::NumF, f32, f32, bool, f32)>,
     /// Dragging a preset field's slider: the field and its track (x0, width), physical px.
     slide_drag: Option<(settings::NumF, f32, f32)>,
+    /// Settings is faded out while the image is dragged.
+    settings_faded: bool,
     /// Hold to compare: the preset shown while a compare button is held.
     ab_hold: Option<crate::filters::Preset>,
     /// The selected preset (index, copy) before its last kernel change, and before its
@@ -1015,6 +1053,7 @@ impl App {
             num_fresh: false,
             hsb_drag: None,
             slide_drag: None,
+            settings_faded: false,
             ab_hold: None,
             ab_kernel: None,
             ab_value: None,
@@ -2442,6 +2481,7 @@ impl App {
                     x: 0,
                     y: 0,
                     xf: Default::default(),
+                    crop: None,
                 };
                 // the processor uses the selected preset; set it for this case
                 let _ = &cpu;
@@ -2539,7 +2579,7 @@ impl App {
             let mut cpu = render::resize_h(&shown, sw, sh, p.resize_code(interp), p.halo_f());
             render::sharpen(&mut cpu, p.amount as f32 / 100.0, p.radius as f32 / 100.0, p.threshold);
             render::smooth_grain(&mut cpu, p.grain);
-            let q = crate::gpu::Hq { key: 0xBEEF ^ n as u64, w: sw, h: sh, kernel: p.resize_code(interp), amount: p.amount as f32 / 100.0, sigma: p.radius as f32 / 100.0, threshold: p.threshold, halo: p.halo_f(), grain: p.grain, x: 0, y: 0, xf };
+            let q = crate::gpu::Hq { key: 0xBEEF ^ n as u64, w: sw, h: sh, kernel: p.resize_code(interp), amount: p.amount as f32 / 100.0, sigma: p.radius as f32 / 100.0, threshold: p.threshold, halo: p.halo_f(), grain: p.grain, x: 0, y: 0, xf, crop: None };
             let raw = self.gpu.as_mut().map(|g| g.hq_readback(self.base_gen as u64, &base, &q)).unwrap_or_default();
             let (uw, uh) = if rot % 2 == 1 { (sh, sw) } else { (sw, sh) };
             let Some(un) = RgbaImage::from_raw(uw, uh, raw) else { eprintln!("selftest xf {xf:?}: readback failed"); continue };
@@ -2889,15 +2929,27 @@ impl App {
             self.gpu_img = Some((l.ox + dx_new, l.oy, l.z, smooth));
             // settled: the full-quality shrink (and sharpening), as the processor does it
             let preset = self.preset();
-            let up_sharp = (preset.amount > 0 || preset.grain > 0 || preset.enlarges(self.cfg.interp)) && preset.smooth() && l.z <= 4.0 && l.sw * l.sh <= 40e6;
+            let filtered = (preset.amount > 0 || preset.grain > 0 || preset.enlarges(self.cfg.interp)) && preset.smooth();
+            // past 4x or 40 MP, only the part on screen is filtered (screen space)
+            let crop = (l.z > 1.001 && filtered).then(|| view_crop(&l, c.w as f64, c.h as f64)).flatten();
+            let up_sharp = filtered && (crop.is_some() || (l.z <= 4.0 && l.sw * l.sh <= 40e6));
             // a playing animation draws its frames from their mipmaps: the full-quality
             // shrink for every frame cost 38% CPU on a 30 fps Lottie
             let playing = self.next_frame_at.is_some();
             if slide_at.is_none() && self.pinch_at.is_none() && !playing && (l.z < 0.999 || (l.z > 1.001 && up_sharp)) {
-                let (sw, sh) = ((l.sw.round() as u32).max(1), (l.sh.round() as u32).max(1));
-                let fp = preset.fingerprint(self.cfg.interp);
+                let (mut sw, mut sh) = ((l.sw.round() as u32).max(1), (l.sh.round() as u32).max(1));
+                let (mut hx, mut hy) = (l.ox.round() as i64, l.oy.round() as i64);
+                let mut fp = preset.fingerprint(self.cfg.interp);
                 let xf = self.gpu_xf();
                 let xk = xf.rot as u64 | (xf.flip_h as u64) << 2 | (xf.flip_v as u64) << 3 | (xf.negative as u64) << 4 | (xf.gamma as u64) << 5;
+                // screen space: the on-screen part, in unrotated image px
+                let mut src_crop = None;
+                if let Some(v) = crop {
+                    let (bw, bh) = (l.sw / l.z, l.sh / l.z);
+                    src_crop = Some(xf.unrotate_rect(v.sx0, v.sy0, v.sx1, v.sy1, bw, bh));
+                    (sw, sh, hx, hy) = (v.w, v.h, v.x, v.y);
+                    fp ^= (v.sx0 as u64).wrapping_mul(0x9E37_79B1) ^ (v.sy0 as u64).rotate_left(29) ^ 0xC809;
+                }
                 let key = (self.base_gen as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (sw as u64) << 40 ^ (sh as u64) << 20 ^ fp.rotate_left(7) ^ xk << 58;
                 self.gpu_hq = Some(crate::gpu::Hq {
                     key,
@@ -2909,9 +2961,10 @@ impl App {
                     threshold: preset.threshold,
                     halo: preset.halo_f(),
                     grain: preset.grain,
-                    x: l.ox.round() as i64,
-                    y: l.oy.round() as i64,
+                    x: hx,
+                    y: hy,
                     xf,
+                    crop: src_crop,
                 });
             }
             if slide_at.is_some() {
@@ -2944,8 +2997,22 @@ impl App {
             } else {
             // Enlarged images go through the resize path too when the preset sharpens,
             // up to 4x and 40 MP; past that, per-pixel sampling (no sharpening).
-            let up_sharp = (preset.amount > 0 || preset.grain > 0 || preset.enlarges(self.cfg.interp)) && preset.smooth() && l.z <= 4.0 && l.sw * l.sh <= 40e6;
-            if self.pinch_at.is_none() && (l.z < 0.999 || (l.z > 1.001 && up_sharp)) {
+            let filtered = (preset.amount > 0 || preset.grain > 0 || preset.enlarges(self.cfg.interp)) && preset.smooth();
+            // past 4x or 40 MP, only the part on screen is filtered (screen space)
+            let crop = (l.z > 1.001 && filtered).then(|| view_crop(&l, c.w as f64, c.h as f64)).flatten();
+            let up_sharp = filtered && (crop.is_some() || (l.z <= 4.0 && l.sw * l.sh <= 40e6));
+            if let (Some(v), true) = (crop, self.pinch_at.is_none()) {
+                let fp = preset.fingerprint(self.cfg.interp) ^ (v.sx0 as u64).wrapping_mul(0x9E37_79B1) ^ (v.sy0 as u64).rotate_left(29) ^ 0xC809;
+                let key = (self.base_gen, v.w, v.h, fp);
+                if self.scaled.as_ref().map(|s| s.0) != Some(key) {
+                    let part = image::imageops::crop_imm(&*base, v.sx0 as u32, v.sy0 as u32, (v.sx1 - v.sx0) as u32, (v.sy1 - v.sy0) as u32).to_image();
+                    let img = self.scale_with_preset(&part, v.w, v.h);
+                    self.scaled = Some((key, img));
+                    self.scaled_hq = true;
+                }
+                let img = &self.scaled.as_ref().unwrap().1;
+                render::blit(c, img, v.x, v.y, bg, checker);
+            } else if self.pinch_at.is_none() && (l.z < 0.999 || (l.z > 1.001 && up_sharp)) {
                 let sw = (l.sw.round() as u32).max(1);
                 let sh = (l.sh.round() as u32).max(1);
                 let key = (self.base_gen, sw, sh, preset.fingerprint(self.cfg.interp));
@@ -4040,6 +4107,19 @@ impl App {
         }
     }
 
+    /// While the image is panned by a drag, Settings fades out (250 ms); on release it
+    /// fades straight back in (125 ms).
+    fn settings_fade(&mut self, out: bool) {
+        if out == self.settings_faded {
+            return;
+        }
+        self.settings_faded = out;
+        #[cfg(target_os = "macos")]
+        if let Some(s) = &self.settings {
+            crate::mac::fade_window(&s.window, if out { 0.0 } else { 1.0 }, if out { 0.25 } else { 0.125 });
+        }
+    }
+
     fn settings_redraw(&self) {
         if let Some(s) = &self.settings {
             s.window.request_redraw();
@@ -4284,6 +4364,13 @@ impl App {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 let act = self.settings.as_ref().and_then(|s| s.hit(s.cursor.0, s.cursor.1));
+                // a click anywhere but the asking row's check or cross keeps the preset
+                if !matches!(act, Some(settings::Act::PresetDelete(_) | settings::Act::PresetClone(_))) {
+                    if let Some(s) = self.settings.as_mut().filter(|s| s.del_confirm.is_some()) {
+                        s.del_confirm = None;
+                        s.window.request_redraw();
+                    }
+                }
                 if let Some(settings::Act::Slide(f)) = act {
                     // press on a slider: the handle jumps under the pointer and follows it
                     let track = self.settings.as_ref().and_then(|s| s.anchor(settings::Act::Slide(f)).map(|(x, _, w)| (x, w, s.cursor.0)));
@@ -4306,6 +4393,9 @@ impl App {
                     }
                 }
                 if let Some(settings::Act::AbHold(i)) = act {
+                    // a value being typed applies first, so the compare sees it
+                    self.num_edit_end(true);
+                    self.ab_state();
                     self.ab_press(Some(i));
                     return;
                 }
@@ -4494,11 +4584,40 @@ impl App {
     }
 
     /// Typing into a number field: show each valid value live.
+    /// Start typing into number field `f`; `fresh`: the first key replaces the value.
+    fn num_edit_begin(&mut self, f: settings::NumF, fresh: bool) {
+        if f.editable(&self.cfg) {
+            let start = f.plain(&self.cfg);
+            self.num_edit_orig = Some(f.spec(&self.cfg).0);
+            self.num_edit_from = Some(self.preset_cfg());
+            self.num_fresh = fresh;
+            if let Some(s) = &mut self.settings {
+                s.num_edit = Some((f, start));
+            }
+        }
+        self.settings_redraw();
+    }
+
+    /// Tab (Shift+Tab back): keep this field's value and type into the next number field
+    /// on the page, in reading order, wrapping at the ends.
+    fn num_edit_tab(&mut self, f: settings::NumF, back: bool) {
+        let Some(s) = &self.settings else { return };
+        let mut fields: Vec<(f32, f32, settings::NumF)> = s.num_fields().into_iter().filter(|x| x.2.editable(&self.cfg)).collect();
+        fields.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        fields.dedup_by(|a, b| a.2 == b.2);
+        let Some(i) = fields.iter().position(|x| x.2 == f) else { return };
+        let n = fields.len();
+        let next = fields[if back { (i + n - 1) % n } else { (i + 1) % n }].2;
+        self.num_edit_end(true);
+        self.num_edit_begin(next, true);
+    }
+
     fn num_edit_key(&mut self, code: KeyCode, text: &str) {
         let Some(s) = &mut self.settings else { return };
         let Some((f, buf)) = &mut s.num_edit else { return };
         let f = *f;
         match code {
+            KeyCode::Tab => return self.num_edit_tab(f, self.mods.shift_key()),
             KeyCode::Escape => return self.num_edit_end(false),
             KeyCode::Enter | KeyCode::NumpadEnter => return self.num_edit_end(true),
             KeyCode::Backspace => {
@@ -4536,6 +4655,24 @@ impl App {
         if !matches!(a, Act::NumEdit(_)) {
             self.num_edit_end(true);
         }
+        // Delete asks inline: the row's clone button becomes a red check (delete) and its
+        // trash a cross (keep); anything else keeps the preset
+        let confirm = self.settings.as_mut().and_then(|s| s.del_confirm.take());
+        let a = match (a, confirm) {
+            (Act::PresetDelete(i), Some(c)) if c == i => {
+                self.settings_redraw();
+                return;
+            }
+            (Act::PresetDelete(i), _) => {
+                if let Some(s) = &mut self.settings {
+                    s.del_confirm = Some(i);
+                }
+                self.settings_redraw();
+                return;
+            }
+            (Act::PresetClone(i), Some(c)) if c == i => Act::PresetDelete(i),
+            (a, _) => a,
+        };
         let before = self.cfg.clone();
         match a {
             Act::Tab(i) => {
@@ -4629,16 +4766,8 @@ impl App {
                     return; // already typing here
                 }
                 self.num_edit_end(true);
-                if f.editable(&self.cfg) {
-                    let start = f.plain(&self.cfg);
-                    self.num_edit_orig = Some(f.spec(&self.cfg).0);
-                    self.num_edit_from = Some(self.preset_cfg());
-                    self.num_fresh = matches!(f, settings::NumF::Hex | settings::NumF::Hue | settings::NumF::Sat | settings::NumF::Bri);
-                    if let Some(s) = &mut self.settings {
-                        s.num_edit = Some((f, start));
-                    }
-                }
-                self.settings_redraw();
+                let fresh = matches!(f, settings::NumF::Hex | settings::NumF::Hue | settings::NumF::Sat | settings::NumF::Bri);
+                self.num_edit_begin(f, fresh);
                 return;
             }
             Act::PresetRename => {
@@ -5714,6 +5843,10 @@ impl App {
                 if let Some((sc, sp, moved)) = self.drag {
                     let dx = position.x - sc.0;
                     let dy = position.y - sc.1;
+                    if !moved && dx.abs() + dy.abs() > 4.0 {
+                        // panning: Settings fades out so the image shows
+                        self.settings_fade(true);
+                    }
                     let moved = moved || dx.abs() + dy.abs() > 4.0;
                     self.drag = Some((sc, sp, moved));
                     self.view.pan_x = sp.0 - dx;
@@ -5861,6 +5994,7 @@ impl App {
                         return;
                     }
                     if let Some(((sx, sy), _, moved)) = self.drag.take() {
+                        self.settings_fade(false);
                         let rect = self.drag_rect && moved;
                         self.drag_rect = false;
                         self.zoom_rect = None;

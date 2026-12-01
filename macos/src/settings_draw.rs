@@ -55,6 +55,8 @@ pub(super) struct DrawState<'a> {
     pub ab_caption: &'a str,
     /// The cursor, physical px: tooltips sit beside it.
     pub cursor: (f32, f32),
+    /// The user preset asking to confirm its delete.
+    pub del_confirm: Option<usize>,
     /// The settings when the dialog opened: a changed value box offers undo to them.
     pub snapshot: &'a Config,
     /// Set while drawing: the compare tooltip to draw last (button, fade).
@@ -421,6 +423,10 @@ fn button_icon(label: &str) -> Option<Icon> {
         "Cancel" => Icon::Close,
         "OK" => Icon::Check,
         "New Preset" => Icon::Plus,
+        // the compare buttons, as ArkVid's
+        "Unfiltered" => Icon::EyeOff,
+        "Last kernel" => Icon::History,
+        "Last value" => Icon::Adjust,
         "Browse…" => Icon::FolderOpen,
         "Clear" => Icon::Eraser,
         "Open" => Icon::FileText,
@@ -465,7 +471,9 @@ fn button(c: &mut Canvas, t: &mut Text, x: f32, mid: f32, w: f32, sf: f32, label
 /// The preset list's width, and the gap between it and the field cards.
 const LIST_W: f32 = 216.0;
 /// The line over the hold-to-compare buttons.
-const AB_W: f32 = 112.0;
+/// 3 x 128 + 2 x 12 = 408, the fields' width: "Last kernel" with its icon needs 24 px
+/// more than the 112 px it had (the dialog is 48 px wider for it).
+const AB_W: f32 = 128.0;
 const AB_CAPTION: &str = "Hold to see the image with:";
 const LIST_GAP: f32 = 12.0;
 /// A field card's label column; the slider fills the room between it and the value box.
@@ -595,7 +603,6 @@ fn preset_editor(c: &mut Canvas, t: &mut Text, cfg: &Config, st: &DrawState, sf:
     }
     text(c, t, Face::Regular, ex + d(4.0), ny + small.1 / 2.0, &cap, small, if held_caption { SLATE200 } else { SLATE500 });
     ny += small.1 + d(8.0);
-    // 3 x 112 + 2 x 12 = 360: the fields' width
     let bw = d(AB_W);
     let mut tip = None;
     for (i, label) in AB_LABELS.iter().enumerate() {
@@ -658,19 +665,26 @@ fn preset_editor(c: &mut Canvas, t: &mut Text, cfg: &Config, st: &DrawState, sf:
                 hit(rx0, ry, rx1, ry + row, act);
                 // icons at the right: clone (and delete for your own) on hover or selection;
                 // a built-in at rest shows its lock
-                let show = i == sel || hov > 0.0;
+                let asking = st.del_confirm == Some(i);
+                let show = i == sel || hov > 0.0 || asking;
                 let mut ix = rx1 - d(8.0) - icon / 2.0;
                 let mut room = rx1 - rx0 - d(16.0);
                 if show {
                     if !builtin {
                         let col = lerp(SLATE400, SLATE100, st.amt(del));
-                        crate::icons::draw(c, Icon::Trash, ix, mid, icon, col);
+                        // asking: the trash is a cross that keeps the preset
+                        crate::icons::draw(c, if asking { Icon::Close } else { Icon::Trash }, ix, mid, icon, col);
                         hit(ix - icon / 2.0 - d(4.0), ry, ix + icon / 2.0 + d(4.0), ry + row, del);
                         ix -= icon + d(8.0);
                         room -= icon + d(8.0);
                     }
                     let col = lerp(SLATE400, SLATE100, st.amt(clone));
-                    crate::icons::draw(c, Icon::Copy, ix, mid, icon, col);
+                    // asking: the clone button is a red check that deletes
+                    if asking {
+                        crate::icons::draw(c, Icon::Check, ix, mid, icon, u::ROSE400);
+                    } else {
+                        crate::icons::draw(c, Icon::Copy, ix, mid, icon, col);
+                    }
                     hit(ix - icon / 2.0 - d(4.0), ry, ix + icon / 2.0 + d(4.0), ry + row, clone);
                     room -= icon + d(8.0);
                 } else if builtin {
@@ -1001,13 +1015,10 @@ pub(super) fn draw(c: &mut Canvas, t: Option<&mut Text>, cfg: &Config, st: &Draw
         let sel = i == st.tab;
         let hv = st.amt(Act::Tab(i));
         if sel {
-            c.fill_rrect(x, y, w, h, d(4.0), PANEL2, 1.0);
+            // ArkVid's selected row: an accent tail and a 4 px accent strip at the right
+            selected_strip(c, x, y, w, h, d(4.0), sf);
         } else if hv > 0.0 {
             c.fill_rrect(x, y, w, h, d(4.0), PANEL2, 0.6 * hv);
-        }
-        if sel {
-            // WinUI selection pill: 3 x 16, blue
-            c.fill_rrect(x, y + h / 2.0 - d(8.0), d(3.0), d(16.0), d(1.5), u::ACCENT_LIGHT, 1.0);
         }
         text(c, t, if sel { Face::Medium } else { Face::Regular }, x + d(16.0), y + h / 2.0, name, body, if sel { SLATE100 } else { SLATE300 });
         hits.push(Hit { x0: x, y0: y, x1: x + w, y1: y + h, act: Act::Tab(i) });
@@ -1017,6 +1028,37 @@ pub(super) fn draw(c: &mut Canvas, t: Option<&mut Text>, cfg: &Config, st: &Draw
         ab_tip(c, t, st, sf, i, a);
     }
     scroll_max
+}
+
+/// ArkVid's selected list row (panel::selected_strip): the accent, screen-blended, from
+/// 0 at 30% of the row's width to 45% at its right end, then a 4 px strip of solid accent
+/// at the right edge, both inside the row's rounded shape.
+fn selected_strip(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, sf: f32) {
+    let strip = (4.0 * sf).round().max(1.0);
+    let (g0, g1) = (x + w * 0.3, x + w - strip);
+    let acc = [(u::ACCENT >> 16 & 0xFF) as f32, (u::ACCENT >> 8 & 0xFF) as f32, (u::ACCENT & 0xFF) as f32];
+    let (x0, y0) = (x.floor().max(0.0) as usize, y.floor().max(0.0) as usize);
+    let (x1, y1) = (((x + w).ceil() as usize).min(c.w), ((y + h).ceil() as usize).min(c.h));
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let cover = (0.5 - crate::render::sd_rrect(fx, fy, x, y, w, h, r)).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                continue;
+            }
+            let a = if fx >= g1 { 1.0 } else { 0.45 * ((fx - g0) / (g1 - g0)).clamp(0.0, 1.0) } * cover;
+            if a <= 0.0 {
+                continue;
+            }
+            let p = &mut c.buf[py * c.w + px];
+            let ch = |sh: u32, k: usize| {
+                let d = (*p >> sh & 0xFF) as f32;
+                let s = acc[k] * a;
+                (255.0 - (255.0 - d) * (255.0 - s) / 255.0).round() as u32
+            };
+            *p = (*p & 0xFF00_0000) | ch(16, 0) << 16 | ch(8, 1) << 8 | ch(0, 2);
+        }
+    }
 }
 
 /// A compare button's tooltip, beside the cursor. Opaque with a LINE edge, as the

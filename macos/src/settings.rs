@@ -16,7 +16,7 @@ use crate::text::Text;
 mod drawing;
 use drawing::{draw, dropdown, DrawState};
 
-pub const W: f64 = 880.0;
+pub const W: f64 = 928.0;
 pub const H: f64 = 600.0;
 
 /// RGB to hue (0..360), saturation and brightness (0..100), as ArkVid's subtitle colour.
@@ -630,6 +630,8 @@ pub struct Dialog {
     /// Hold-to-compare buttons: which may be held, and which is held now.
     pub ab_on: [bool; 3],
     pub ab_held: Option<u8>,
+    /// The user preset whose Delete waits for its check (delete) or cross (keep).
+    pub del_confirm: Option<usize>,
     /// Each button's tooltip, and the caption while one is held.
     pub ab_tips: [String; 3],
     pub ab_caption: String,
@@ -691,7 +693,7 @@ impl Dialog {
     pub fn new(window: Arc<Window>, snapshot: Config, tab: usize) -> Option<Self> {
         let ctx = softbuffer::Context::new(window.clone()).ok()?;
         let surface = softbuffer::Surface::new(&ctx, window.clone()).ok()?;
-        Some(Self { window, _ctx: ctx, surface, tab, snapshot, cursor: (0.0, 0.0), hover: None, hover_fx: Vec::new(), hover_at: std::time::Instant::now(), capturing: None, renaming: false, ab_on: [false; 3], ab_held: None, ab_tips: Default::default(), ab_caption: String::new(), rename_fresh: false, preset_first: 0, preset_fit: 8, num_edit: None, scroll: 0.0, scroll_max: 0.0, mica: false, card: None, card_hits: Vec::new(), card_hover: None, card_at: None, upd: Upd::Idle, upd_prev: Upd::Idle, upd_at: std::time::Instant::now(), hits: Vec::new(), drop: None })
+        Some(Self { window, _ctx: ctx, surface, tab, snapshot, cursor: (0.0, 0.0), hover: None, hover_fx: Vec::new(), hover_at: std::time::Instant::now(), capturing: None, renaming: false, ab_on: [false; 3], ab_held: None, del_confirm: None, ab_tips: Default::default(), ab_caption: String::new(), rename_fresh: false, preset_first: 0, preset_fit: 8, num_edit: None, scroll: 0.0, scroll_max: 0.0, mica: false, card: None, card_hits: Vec::new(), card_hover: None, card_at: None, upd: Upd::Idle, upd_prev: Upd::Idle, upd_at: std::time::Instant::now(), hits: Vec::new(), drop: None })
     }
 
     /// Scroll the page by `dy` design px.
@@ -720,6 +722,14 @@ impl Dialog {
         } else if r >= self.preset_first + self.preset_fit {
             self.preset_first = r + 1 - self.preset_fit;
         }
+    }
+
+    /// The page's number fields as drawn: (top, left, field).
+    pub fn num_fields(&self) -> Vec<(f32, f32, NumF)> {
+        self.hits.iter().filter_map(|h| match h.act {
+            Act::NumEdit(f) => Some((h.y0, h.x0, f)),
+            _ => None,
+        }).collect()
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Act> {
@@ -778,6 +788,7 @@ impl Dialog {
             ab_tips: &self.ab_tips,
             ab_caption: &self.ab_caption,
             cursor: self.cursor,
+            del_confirm: self.del_confirm,
             snapshot: &self.snapshot,
             ab_tip: std::cell::Cell::new(None),
             rename_fresh: self.rename_fresh,
