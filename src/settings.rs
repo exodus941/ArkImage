@@ -648,6 +648,10 @@ pub struct Dialog {
     pub scroll_max: f32,
     /// The window has a Mica backdrop: the navigation pane is drawn see-through.
     pub mica: bool,
+    /// The dialog's opacity now, and a fade in progress (from, to, start, seconds); set
+    /// on each redraw (Core Animation fades lost to a fade-out still running).
+    pub alpha: f32,
+    pub fade: Option<(f32, f32, std::time::Instant, f32)>,
     /// The install card over the dialog, its button rectangles and hovered button.
     pub card: Option<crate::install::Card>,
     pub card_hits: Vec<(f32, f32, f32, f32)>,
@@ -693,7 +697,7 @@ impl Dialog {
     pub fn new(window: Arc<Window>, snapshot: Config, tab: usize) -> Option<Self> {
         let ctx = softbuffer::Context::new(window.clone()).ok()?;
         let surface = softbuffer::Surface::new(&ctx, window.clone()).ok()?;
-        Some(Self { window, _ctx: ctx, surface, tab, snapshot, cursor: (0.0, 0.0), hover: None, hover_fx: Vec::new(), hover_at: std::time::Instant::now(), capturing: None, renaming: false, ab_on: [false; 3], ab_held: None, del_confirm: None, ab_tips: Default::default(), ab_caption: String::new(), rename_fresh: false, preset_first: 0, preset_fit: 8, num_edit: None, scroll: 0.0, scroll_max: 0.0, mica: false, card: None, card_hits: Vec::new(), card_hover: None, card_at: None, upd: Upd::Idle, upd_prev: Upd::Idle, upd_at: std::time::Instant::now(), hits: Vec::new(), drop: None })
+        Some(Self { window, _ctx: ctx, surface, tab, snapshot, cursor: (0.0, 0.0), hover: None, hover_fx: Vec::new(), hover_at: std::time::Instant::now(), capturing: None, renaming: false, ab_on: [false; 3], ab_held: None, del_confirm: None, ab_tips: Default::default(), ab_caption: String::new(), rename_fresh: false, preset_first: 0, preset_fit: 8, num_edit: None, scroll: 0.0, scroll_max: 0.0, mica: false, alpha: 1.0, fade: None, card: None, card_hits: Vec::new(), card_hover: None, card_at: None, upd: Upd::Idle, upd_prev: Upd::Idle, upd_at: std::time::Instant::now(), hits: Vec::new(), drop: None })
     }
 
     /// Scroll the page by `dy` design px.

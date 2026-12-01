@@ -74,8 +74,6 @@ pub enum MenuEntry {
     Sub(String, Vec<MenuEntry>),
 }
 
-/// Hide a shown window from the screen without hiding it from the system (DWM cloak),
-/// so it can paint its first frame unseen.
 /// Fade a window to `to` (0-1) over `secs`: a layered window, its alpha stepped every
 /// 16 ms on a thread. A newer fade stops an older one. At 1 the layered style goes,
 /// so the window draws as before.
@@ -129,6 +127,8 @@ fn fade_window(w: &Window, to: f32, secs: f32) {
     });
 }
 
+/// Hide a shown window from the screen without hiding it from the system (DWM cloak),
+/// so it can paint its first frame unseen.
 #[cfg(windows)]
 fn cloak(w: &Window, on: bool) {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -482,10 +482,16 @@ const HELP: &[(&str, &str)] = &[
     ("F1  X  Esc", "This help / exit"),
 ];
 
-#[derive(Clone, Copy)]
+/// Filters apply up to this zoom, or past it while the whole image still fits the screen
+/// the window is on (App::filter_zoom_ok); past both the view is sampled raw. Filtering
+/// the on-screen part past 4x made panning sluggish (it is made again on every pan
+/// step), so the user set the limit at 500%, and later let a screen-sized image past it.
+const FILTER_MAX_Z: f64 = 5.0;
+
 /// The on-screen part of an enlarged image, for filtering in screen space: source px
 /// (shown orientation, whole px, 8 px of margin for the kernels) and where its resized
-/// copy lands (target px). None when the whole image fits the 4x / 40 MP limits.
+/// copy lands (target px). None when the whole result fits 40 MP.
+#[derive(Clone, Copy)]
 struct ViewCrop {
     sx0: f64,
     sy0: f64,
@@ -498,7 +504,7 @@ struct ViewCrop {
 }
 
 fn view_crop(l: &Layout, cw: f64, ch: f64) -> Option<ViewCrop> {
-    if l.z <= 4.0 && l.sw * l.sh <= 40e6 {
+    if l.sw * l.sh <= 40e6 {
         return None;
     }
     let (bw, bh) = ((l.sw / l.z).round(), (l.sh / l.z).round());
@@ -2983,9 +2989,10 @@ impl App {
             // settled: the full-quality shrink (and sharpening), as the processor does it
             let preset = self.preset();
             let filtered = (preset.amount > 0 || preset.grain > 0 || preset.enlarges(self.cfg.interp)) && preset.smooth();
-            // past 4x or 40 MP, only the part on screen is filtered (screen space)
-            let crop = (l.z > 1.001 && filtered).then(|| view_crop(&l, c.w as f64, c.h as f64)).flatten();
-            let up_sharp = filtered && (crop.is_some() || (l.z <= 4.0 && l.sw * l.sh <= 40e6));
+            // up to 500%; past 40 MP only the part on screen is filtered (screen space)
+            let zoom_ok = self.filter_zoom_ok(&l);
+            let crop = (l.z > 1.001 && filtered && zoom_ok).then(|| view_crop(&l, c.w as f64, c.h as f64)).flatten();
+            let up_sharp = filtered && zoom_ok && (crop.is_some() || l.sw * l.sh <= 40e6);
             // a playing animation draws its frames from their mipmaps: the full-quality
             // shrink for every frame cost 38% CPU on a 30 fps Lottie
             let playing = self.next_frame_at.is_some();
@@ -3051,9 +3058,10 @@ impl App {
             // Enlarged images go through the resize path too when the preset sharpens,
             // up to 4x and 40 MP; past that, per-pixel sampling (no sharpening).
             let filtered = (preset.amount > 0 || preset.grain > 0 || preset.enlarges(self.cfg.interp)) && preset.smooth();
-            // past 4x or 40 MP, only the part on screen is filtered (screen space)
-            let crop = (l.z > 1.001 && filtered).then(|| view_crop(&l, c.w as f64, c.h as f64)).flatten();
-            let up_sharp = filtered && (crop.is_some() || (l.z <= 4.0 && l.sw * l.sh <= 40e6));
+            // up to 500%; past 40 MP only the part on screen is filtered (screen space)
+            let zoom_ok = self.filter_zoom_ok(&l);
+            let crop = (l.z > 1.001 && filtered && zoom_ok).then(|| view_crop(&l, c.w as f64, c.h as f64)).flatten();
+            let up_sharp = filtered && zoom_ok && (crop.is_some() || l.sw * l.sh <= 40e6);
             if let (Some(v), true) = (crop, self.pinch_at.is_none()) {
                 let fp = preset.fingerprint(self.cfg.interp) ^ (v.sx0 as u64).wrapping_mul(0x9E37_79B1) ^ (v.sy0 as u64).rotate_left(29) ^ 0xC809;
                 let key = (self.base_gen, v.w, v.h, fp);
@@ -4160,22 +4168,72 @@ impl App {
         }
     }
 
-    /// While the image is panned by a drag, Settings fades out (250 ms); on release it
-    /// fades straight back in (125 ms).
-    fn settings_fade(&mut self, out: bool) {
+    /// Filters apply at this zoom: up to FILTER_MAX_Z, or past it while the whole image
+    /// still fits the screen the window is on.
+    fn filter_zoom_ok(&self, l: &Layout) -> bool {
+        l.z <= FILTER_MAX_Z
+            || self.window.as_ref().and_then(|w| w.current_monitor()).is_some_and(|m| {
+                let s = m.size();
+                l.sw <= s.width as f64 + 0.5 && l.sh <= s.height as f64 + 0.5
+            })
+    }
+
+    /// True while a drag on this window's image has moved past 4 px: a pan, or the
+    /// blue quick-zoom rectangle.
+    pub fn panning(&self) -> bool {
+        // test hook: ARKIMAGE_TEST_PAN=<a>-<b> pans from a to b ms after start
+        static FAKE: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+        let fake = FAKE.get_or_init(|| {
+            let v = std::env::var("ARKIMAGE_TEST_PAN").ok()?;
+            let (a, b) = v.split_once('-')?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        });
+        if let Some((a, b)) = *fake {
+            let ms = crate::T0.get().map_or(0, |t| t.elapsed().as_millis() as u64);
+            if ms >= a && ms < b {
+                return true;
+            }
+        }
+        self.drag.is_some_and(|(_, _, moved)| moved)
+    }
+
+    /// While an image is panned by a drag, in any window, Settings fades out (250 ms); once
+    /// no window pans it fades straight back in (125 ms). The master asks every window
+    /// after each event: a pan set by one event and cleared by another, in another
+    /// window, left Settings hidden.
+    pub fn sync_settings_fade(&mut self, panning: bool) {
+        let out = panning && self.settings.is_some();
         if out == self.settings_faded {
             return;
         }
         self.settings_faded = out;
         crate::trace(&format!("settings fade {}", if out { "out" } else { "in" }));
-        #[cfg(target_os = "macos")]
-        if let Some(s) = &self.settings {
-            crate::mac::fade_window(&s.window, if out { 0.0 } else { 1.0 }, if out { 0.25 } else { 0.125 });
-        }
+        // Windows steps the fade on its own thread (fade_window); the Mac on the master loop
         #[cfg(windows)]
         if let Some(s) = &self.settings {
             fade_window(&s.window, if out { 0.0 } else { 1.0 }, if out { 0.25 } else { 0.125 });
         }
+        #[cfg(not(windows))]
+        if let Some(s) = &mut self.settings {
+            s.fade = Some((s.alpha, if out { 0.0 } else { 1.0 }, Instant::now(), if out { 0.25 } else { 0.125 }));
+        }
+        self.step_settings_fade();
+    }
+
+    /// One step of the Settings fade; true while it still runs. The master calls it on
+    /// every loop pass: driven by the dialog's own redraws it stopped at 0, as macOS
+    /// does not redraw a window it cannot see.
+    pub fn step_settings_fade(&mut self) -> bool {
+        let Some(s) = &mut self.settings else { return false };
+        let Some((from, to, t0, secs)) = s.fade else { return false };
+        let k = (t0.elapsed().as_secs_f32() / secs).min(1.0);
+        s.alpha = from + (to - from) * k;
+        #[cfg(target_os = "macos")]
+        crate::mac::set_alpha(&s.window, s.alpha as f64);
+        if k >= 1.0 {
+            s.fade = None;
+        }
+        k < 1.0
     }
 
     fn settings_redraw(&self) {
@@ -5901,10 +5959,6 @@ impl App {
                 if let Some((sc, sp, moved)) = self.drag {
                     let dx = position.x - sc.0;
                     let dy = position.y - sc.1;
-                    if !moved && dx.abs() + dy.abs() > 4.0 {
-                        // panning: Settings fades out so the image shows
-                        self.settings_fade(true);
-                    }
                     let moved = moved || dx.abs() + dy.abs() > 4.0;
                     self.drag = Some((sc, sp, moved));
                     self.view.pan_x = sp.0 - dx;
@@ -6052,7 +6106,6 @@ impl App {
                         return;
                     }
                     if let Some(((sx, sy), _, moved)) = self.drag.take() {
-                        self.settings_fade(false);
                         let rect = self.drag_rect && moved;
                         self.drag_rect = false;
                         self.zoom_rect = None;
