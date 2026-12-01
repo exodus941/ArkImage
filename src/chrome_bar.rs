@@ -36,6 +36,28 @@ fn layout(s: &State) -> (Vec<(&'static str, f32, Icon, &'static str)>, Vec<f32>,
 const TIP_H: f32 = 24.0;
 const TIP_PAD: f32 = 8.0;
 const TIP_GAP: f32 = 8.0;
+/// Shortcut text in a tooltip: fainter than the label's #F0F0F0.
+const TIP_KEY: u32 = 0x9A9A9A;
+
+/// Keyboard shortcut shown after a button's tooltip, as the menu labels it; "" for none.
+fn tip_key(id: &str) -> &'static str {
+    match id {
+        "bar_open" => "F2",
+        "bar_grid" => "Enter",
+        "tb_exif" => "Tab",
+        "tb_full" => "F11",
+        "bar_zin" => "+",
+        "bar_zout" => "-",
+        "bar_rotl" => "Alt+Left",
+        "bar_rotr" => "Alt+Right",
+        "bar_fliph" => "Ctrl+Shift+M",
+        "bar_flipv" => "Ctrl+Shift+F",
+        "bar_lock" => "~",
+        "bar_prev" => "Left",
+        "bar_next" => "Right",
+        _ => "",
+    }
+}
 
 /// Every item of the row in order: id, icon, tooltip; an empty id is a separator.
 fn row(s: &State) -> Vec<(&'static str, Icon, &'static str)> {
@@ -198,14 +220,24 @@ pub(super) fn draw_bottom(c: &mut Canvas, mut t: Option<&mut Text>, s: &State, h
             continue;
         }
         let px = 12.0 * sf;
-        let w = (t.width(tip, px) + 2.0 * TIP_PAD * sf).round();
+        // the shortcut follows the label in brackets, one space on, in a fainter grey
+        let key = tip_key(id);
+        let key = if key.is_empty() { String::new() } else { format!(" ({key})") };
+        let tw = t.width(tip, px);
+        let w = (tw + t.width(&key, px) + 2.0 * TIP_PAD * sf).round();
         let h = (TIP_H * sf).round();
         let x = (at(off) - w / 2.0).round().clamp(0.0, (c.w as f32 - w).max(0.0));
         let y = (cy - PLATE * sf / 2.0 - TIP_GAP * sf - h).round();
         c.fill_rrect(x, y, w, h, 8.0 * sf, 0x101010, 0.92 * a);
         let lh = t.line_height(px);
         let col = mix(0x101010, 0xF0F0F0, (a * 255.0) as u32);
-        t.draw(c, (x + TIP_PAD * sf).round(), (y + (h - lh) / 2.0).round(), tip, px, col);
+        let ty = (y + (h - lh) / 2.0).round();
+        let tx = (x + TIP_PAD * sf).round();
+        t.draw(c, tx, ty, tip, px, col);
+        if !key.is_empty() {
+            let kcol = mix(0x101010, TIP_KEY, (a * 255.0) as u32);
+            t.draw(c, tx + tw, ty, &key, px, kcol);
+        }
     }
     // page-number pill while the page track is dragged: 8 px above the cursor's hotspot;
     // at the left end its left edge is 8 px right of the cursor, at the centre it is

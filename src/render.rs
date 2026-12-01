@@ -566,9 +566,10 @@ pub fn blit_sample(
     });
 }
 
-/// Resize. filter: 0 nearest, 1 bilinear, 2 Lanczos3, 3 quick preview, 4 bicubic.
-/// Unsharp mask: out = px + amount * (px - Gaussian(px, sigma)) per colour channel,
-/// only where |px - blur| > threshold; alpha kept. Separable blur, half-width 2.5 sigma.
+/// Unsharp mask: out = px + amount * g * (px - Gaussian(px, sigma)) per colour channel;
+/// alpha kept. Separable blur, half-width 2.5 sigma. Soft threshold: g is 0 up to
+/// |px - blur| = threshold and rises smoothly to 1 at twice it, so small differences
+/// (noise) are boosted less and no hard step adds speckle of its own.
 pub fn sharpen(img: &mut RgbaImage, amount: f32, sigma: f32, threshold: u8) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 2 || h < 2 || amount <= 0.0 {
@@ -621,8 +622,9 @@ pub fn sharpen(img: &mut RgbaImage, amount: f32, sigma: f32, threshold: u8) {
                             }
                             let p = src[(y * w + x) * 4 + c] as f32;
                             let d = p - blur;
-                            if d.abs() > thr {
-                                row[x * 4 + c] = (p + amount * d).round().clamp(0.0, 255.0) as u8;
+                            let g = soft_gain(d, thr);
+                            if g > 0.0 {
+                                row[x * 4 + c] = (p + amount * g * d).round().clamp(0.0, 255.0) as u8;
                             }
                         }
                     }
@@ -632,9 +634,108 @@ pub fn sharpen(img: &mut RgbaImage, amount: f32, sigma: f32, threshold: u8) {
     });
 }
 
+/// Soft threshold gain, 0-1: smoothstep from |d| = thr to 2 thr; 1 with no threshold.
+/// The GPU's `sharp_v` does the same.
+pub fn soft_gain(d: f32, thr: f32) -> f32 {
+    if thr <= 0.0 {
+        return 1.0;
+    }
+    let t = ((d.abs() - thr) / thr).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Grain smoothing after sharpening: an edge-aware 3x3 average. A neighbour counts by
+/// its place (1 centre, 0.6 side, 0.35 corner) times exp(-d^2 / 2 s^2), d its colour
+/// distance and s = `strength` (1-100): speckle averages away, an edge (large d) stays.
+/// Alpha kept; edge pixels read their clamped neighbours. The GPU's `grain` matches.
+pub fn smooth_grain(img: &mut RgbaImage, strength: u8) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if strength == 0 || w < 2 || h < 2 {
+        return;
+    }
+    let src = img.as_raw().clone();
+    let k = 1.0 / (2.0 * strength as f32 * strength as f32);
+    let row = w * 4;
+    par_rows(img, row, |y, orow| {
+        for x in 0..w {
+            let c = &src[(y * w + x) * 4..(y * w + x) * 4 + 4];
+            let mut acc = [0f32; 3];
+            let mut ws = 0f32;
+            for dy in -1i32..=1 {
+                let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                for dx in -1i32..=1 {
+                    let sx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                    let q = &src[(sy * w + sx) * 4..(sy * w + sx) * 4 + 4];
+                    let d2: f32 = (0..3).map(|i| (q[i] as f32 - c[i] as f32).powi(2)).sum();
+                    let sp = match dx.abs() + dy.abs() {
+                        0 => 1.0,
+                        1 => 0.6,
+                        _ => 0.35,
+                    };
+                    let wt = sp * (-d2 * k).exp();
+                    for i in 0..3 {
+                        acc[i] += wt * q[i] as f32;
+                    }
+                    ws += wt;
+                }
+            }
+            for i in 0..3 {
+                orow[x * 4 + i] = (acc[i] / ws).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Grain smoothing flattens a one-pixel speck on a flat field and leaves a hard edge
+    /// as it was; strength 0 changes nothing.
+    #[test]
+    fn grain_smoothing_keeps_edges() {
+        let mut img = RgbaImage::from_fn(16, 8, |x, _| if x < 8 { image::Rgba([40, 40, 40, 255]) } else { image::Rgba([220, 220, 220, 255]) });
+        img.put_pixel(3, 4, image::Rgba([52, 52, 52, 255]));
+        let before = img.clone();
+        let mut off = img.clone();
+        smooth_grain(&mut off, 0);
+        assert_eq!(off, before);
+        smooth_grain(&mut img, 16);
+        let speck = img.get_pixel(3, 4)[0];
+        assert!(speck < 48, "speck {speck} should fall towards 40");
+        for y in 0..8 {
+            assert_eq!(img.get_pixel(7, y)[0], 40, "dark side of the edge moved");
+            assert_eq!(img.get_pixel(8, y)[0], 220, "light side of the edge moved");
+        }
+    }
+
+    /// Soft threshold: no gain at or under the threshold, full gain from twice it.
+    #[test]
+    fn soft_threshold_ramps() {
+        assert_eq!(soft_gain(3.0, 0.0), 1.0);
+        assert_eq!(soft_gain(6.0, 6.0), 0.0);
+        assert_eq!(soft_gain(12.0, 6.0), 1.0);
+        assert!((soft_gain(9.0, 6.0) - 0.5).abs() < 1e-6);
+    }
+
+    /// Halo prevention at 50 % lands between the plain and the clamped results.
+    #[test]
+    fn halo_half_is_between() {
+        let img = RgbaImage::from_fn(40, 8, |x, _| if x < 20 { image::Rgba([30, 30, 30, 255]) } else { image::Rgba([230, 230, 230, 255]) });
+        let plain = resize_h(&img, 157, 8, 2, 0.0);
+        let full = resize_h(&img, 157, 8, 2 | 0x80, 1.0);
+        let half = resize_h(&img, 157, 8, 2 | 0x80, 0.5);
+        let mut moved = 0;
+        for x in 0..157 {
+            let (p, f, hh) = (plain.get_pixel(x, 4)[0] as i32, full.get_pixel(x, 4)[0] as i32, half.get_pixel(x, 4)[0] as i32);
+            assert!(hh >= p.min(f) - 1 && hh <= p.max(f) + 1, "x {x}: {hh} not between {p} and {f}");
+            if p != f {
+                moved += 1;
+                assert!(hh != p && hh != f || (p - f).abs() <= 1, "x {x}: {hh} is not a blend of {p} and {f}");
+            }
+        }
+        assert!(moved > 0, "the edge rang nowhere");
+    }
 
     /// A see-through image blends into the glass: alpha 0 keeps plain glass, each step of
     /// alpha takes glass away and adds colour, and alpha 1 is no longer a jump to a solid
@@ -897,7 +998,13 @@ fn par_rows(out: &mut [u8], row: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
 }
 
 pub fn resize_table(img: &RgbaImage, w: u32, h: u32, code: u8) -> RgbaImage {
-    let clamp = code & 0x80 != 0;
+    resize_table_h(img, w, h, code, 1.0)
+}
+
+/// `resize_table` with Halo prevention at `halo` (0-1) when bit 7 is set: the result moves
+/// that far from the plain sum towards the range of the pixels read.
+pub fn resize_table_h(img: &RgbaImage, w: u32, h: u32, code: u8, halo: f32) -> RgbaImage {
+    let clamp = code & 0x80 != 0 && halo > 0.0;
     let (sw, sh) = img.dimensions();
     let alpha = img.pixels().any(|p| p[3] < 255);
     let mut cur: Vec<u8> = img.as_raw().clone();
@@ -930,7 +1037,8 @@ pub fn resize_table(img: &RgbaImage, w: u32, h: u32, code: u8) -> RgbaImage {
         for c in 0..4 {
             let mut r = (s[c] >> prec).clamp(0, 255) as u8;
             if clamp && size > 0 {
-                r = r.clamp(mn[c], mx[c]);
+                let cl = r.clamp(mn[c], mx[c]);
+                r = halo_mix(r, cl, halo);
             }
             o[c] = r;
         }
@@ -981,16 +1089,29 @@ pub fn resize_table(img: &RgbaImage, w: u32, h: u32, code: u8) -> RgbaImage {
 }
 
 pub fn resize(img: &RgbaImage, w: u32, h: u32, filter: u8) -> RgbaImage {
+    resize_h(img, w, h, filter, 1.0)
+}
+
+/// Halo prevention between a plain result and its clamped one, rounded as the GPU's `mix`.
+pub fn halo_mix(r: u8, cl: u8, halo: f32) -> u8 {
+    if halo >= 1.0 {
+        return cl;
+    }
+    (r as f32 + (cl as f32 - r as f32) * halo).round().clamp(0.0, 255.0) as u8
+}
+
+/// `resize` with Halo prevention at strength `halo` (0-1); bit 7 of `filter` turns it on.
+pub fn resize_h(img: &RgbaImage, w: u32, h: u32, filter: u8, halo: f32) -> RgbaImage {
     use fast_image_resize as fr;
     let w = w.max(1);
     let h = h.max(1);
     if img.width() > 0 && img.height() > 0 {
-        if let Some(o) = crate::res2d::resize(img, w, h, filter) {
+        if let Some(o) = crate::res2d::resize(img, w, h, filter, halo) {
             return o;
         }
     }
     if uses_table(filter) && img.width() > 0 && img.height() > 0 {
-        return resize_table(img, w, h, filter);
+        return resize_table_h(img, w, h, filter, halo);
     }
     let fallback = || image::imageops::resize(img, w, h, image::imageops::FilterType::Triangle);
     let alg = match filter {

@@ -531,10 +531,10 @@ impl Config {
         for (i, b) in self.keys.iter().enumerate() {
             s.push_str(&format!("key{} = {}\n", i + 1, b.format(true)));
         }
-        s.push_str("; your filter presets: name|kernel|amount|radius|threshold\n");
+        s.push_str("; your filter presets: name|kernel|amount|radius|threshold|clamp|halo|grain\n");
         s.push_str("; kernel 1 none, 2 bilinear, 3 bicubic, 4 Lanczos3, 5 Lanczos4, 6 Mitchell, 7 Area, 8 Parzen, 9 Bell,\n");
         s.push_str("; 10 Cubic, 11 Notch, 12 Simon, 13 Rifman, 14 Lanczos6, 15 Kaiser, 16 Sinc, 17 Content-Aware;\n");
-        s.push_str("; a 6th field of 1 turns on Clamp Ringing;\n");
+        s.push_str("; clamp is 1 when halo > 0 (for older versions); halo prevention and grain smoothing 0-100;\n");
         s.push_str("; amount and radius in hundredths (60 = 0.60); threshold 0-64\n");
         for p in &self.filter_presets {
             s.push_str(&format!("filter_preset = {}\n", p.format()));

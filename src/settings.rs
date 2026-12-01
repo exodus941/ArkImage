@@ -78,8 +78,6 @@ pub enum BoolF {
     SortDesc,
     AutoUpdate,
     Gpu,
-    /// Clamp Ringing of the selected filter preset.
-    Clamp,
     Acrylic,
     /// The slide and motion blur between images.
     Transition,
@@ -98,10 +96,13 @@ pub enum ChoiceF {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum NumF {
     ThumbCacheMb,
-    /// Sharpen amount, radius and threshold of the selected filter preset.
+    /// Halo prevention, sharpen amount, radius and threshold, and grain smoothing of the
+    /// selected filter preset.
+    Halo,
     Amount,
     Radius,
     Threshold,
+    Grain,
     /// The background colour as hex, and as hue, saturation and brightness.
     Hex,
     Hue,
@@ -111,6 +112,38 @@ pub enum NumF {
 
 /// The Filters tab's index in TABS.
 pub const FILTERS_TAB: usize = 3;
+
+/// Preset list rows, 32 px each. The list runs from the page top to 16 px above the
+/// footer, less 12 px and the 32 px New Preset button; as many rows show as fit.
+pub const PRESET_ROW: f32 = 32.0;
+
+/// Help under the preset fields.
+pub const PRESET_NOTES: [&str; 3] = [
+    "Built-in presets are locked: clone one to change it. Double-click your own to rename it.",
+    "Drag a slider, or click a value to type it. Esc undoes.",
+    "Amount 0 turns sharpening off. Halo prevention and grain smoothing keep edges clean.",
+];
+
+/// One row of the preset list.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PresetRow {
+    /// "Built-in" or "Yours".
+    Header(&'static str),
+    /// Preset index among all presets.
+    Preset(usize),
+}
+
+/// The preset list: the built-ins, then the user's own under their own header.
+pub fn preset_rows(c: &Config) -> Vec<PresetRow> {
+    let nb = crate::filters::builtin_count();
+    let mut v = vec![PresetRow::Header("Built-in")];
+    v.extend((0..nb).map(PresetRow::Preset));
+    if !c.filter_presets.is_empty() {
+        v.push(PresetRow::Header("Yours"));
+        v.extend((nb..nb + c.filter_presets.len()).map(PresetRow::Preset));
+    }
+    v
+}
 
 /// The selected preset, if the user may edit it.
 pub fn user_preset(c: &mut Config) -> Option<&mut crate::filters::Preset> {
@@ -146,14 +179,13 @@ impl BoolF {
             BoolF::SortDesc => c.sort_desc,
             BoolF::AutoUpdate => c.auto_update,
             BoolF::Gpu => c.gpu,
-            BoolF::Clamp => crate::filters::get(&c.filter_presets, c.filter).clamp,
             BoolF::Acrylic => c.acrylic,
             BoolF::Transition => c.slide_ms > 0,
         }
     }
-    /// False for a switch the user may not change now (a built-in preset's Clamp Ringing).
-    pub fn editable(self, c: &Config) -> bool {
-        self != BoolF::Clamp || !preset_locked(c)
+    /// False for a switch the user may not change now.
+    pub fn editable(self, _c: &Config) -> bool {
+        true
     }
     pub fn toggle(self, c: &mut Config) {
         let v = !self.get(c);
@@ -173,11 +205,6 @@ impl BoolF {
             BoolF::Gpu => c.gpu = v,
             BoolF::Acrylic => c.acrylic = v,
             BoolF::Transition => c.slide_ms = if v { 250 } else { 0 },
-            BoolF::Clamp => {
-                if let Some(p) = user_preset(c) {
-                    p.clamp = v;
-                }
-            }
         }
     }
 }
@@ -248,6 +275,8 @@ impl NumF {
             NumF::Amount => (p.amount as i64, 10, 0, f::AMOUNT_MAX as i64, ""),
             NumF::Radius => (p.radius as i64, 10, f::RADIUS_MIN as i64, f::RADIUS_MAX as i64, "px"),
             NumF::Threshold => (p.threshold as i64, 1, 0, f::THRESHOLD_MAX as i64, ""),
+            NumF::Halo => (p.halo as i64, 5, 0, f::HALO_MAX as i64, "%"),
+            NumF::Grain => (p.grain as i64, 1, 0, f::GRAIN_MAX as i64, ""),
         }
     }
     /// The value as shown: amount and radius are stored in hundredths.
@@ -255,7 +284,7 @@ impl NumF {
         let (v, _, _, _, unit) = self.spec(c);
         let num = match self {
             NumF::Hex => return format!("#{v:06X}"),
-            NumF::Hue | NumF::Sat | NumF::Bri => return format!("{v}{unit}"),
+            NumF::Hue | NumF::Sat | NumF::Bri | NumF::Halo => return format!("{v}{unit}"),
             NumF::Amount | NumF::Radius => format!("{:.2}", v as f64 / 100.0),
             _ => v.to_string(),
         };
@@ -270,7 +299,11 @@ impl NumF {
         if self == NumF::Hue { 1.8 } else { 0.5 }
     }
     pub fn editable(self, c: &Config) -> bool {
-        !matches!(self, NumF::Amount | NumF::Radius | NumF::Threshold) || !preset_locked(c)
+        !self.preset_field() || !preset_locked(c)
+    }
+    /// A field of the selected filter preset; each has a slider beside it.
+    pub fn preset_field(self) -> bool {
+        matches!(self, NumF::Halo | NumF::Amount | NumF::Radius | NumF::Threshold | NumF::Grain)
     }
     pub fn step(self, c: &mut Config, dir: i64) {
         if !self.editable(c) {
@@ -322,6 +355,8 @@ impl NumF {
             NumF::Amount => user_preset(c).into_iter().for_each(|p| p.amount = nv as u16),
             NumF::Radius => user_preset(c).into_iter().for_each(|p| p.radius = nv as u16),
             NumF::Threshold => user_preset(c).into_iter().for_each(|p| p.threshold = nv as u8),
+            NumF::Halo => user_preset(c).into_iter().for_each(|p| p.halo = nv as u8),
+            NumF::Grain => user_preset(c).into_iter().for_each(|p| p.grain = nv as u8),
         }
     }
 }
@@ -351,13 +386,12 @@ enum Ctl {
     Colour(&'static str),
     Path(&'static str, PathF),
     Button(&'static str, Act),
-    /// Two buttons on one row; the second is greyed when `bool` is false.
-    Buttons(&'static str, Act, &'static str, Act),
     /// The version and the update check: status on the left, button on the right.
     Version,
     Note(&'static str),
-    /// Name of the selected filter preset, editable for the user's own.
-    PresetName,
+    /// The Filters page: the preset list with New Preset under it, and the selected
+    /// preset's fields beside it.
+    PresetEditor,
     KeyHeader,
     KeyRow(usize),
     MouseRow(usize),
@@ -374,12 +408,20 @@ pub enum Act {
     Clear(PathF),
     OpenIni,
     ClearThumbs,
-    /// Copy the selected filter preset into a new user preset.
+    /// A new user preset, from No Filter.
     PresetNew,
-    /// Delete the selected user preset.
-    PresetDelete,
+    /// Select preset `i` (a second click soon after renames a user preset).
+    PresetSelect(usize),
+    /// Copy preset `i` into a new user preset.
+    PresetClone(usize),
+    /// Delete user preset `i` (index among all presets).
+    PresetDelete(usize),
     /// Start typing a new name for the selected user preset.
     PresetRename,
+    /// The preset list's area, for the mouse wheel.
+    PresetList,
+    /// Press and drag a preset field's slider.
+    Slide(NumF),
     /// Start typing a value into a number field.
     NumEdit(NumF),
     KeyToggle(usize),
@@ -442,21 +484,7 @@ fn page(i: usize) -> Vec<Ctl> {
             Gap,
             Num("Thumbnail cache on disk (0 = off):", NumF::ThumbCacheMb),
         ],
-        FILTERS_TAB => vec![
-            Choice("Preset:", ChoiceF::Filter),
-            Buttons("New (copy of this preset)", Act::PresetNew, "Delete", Act::PresetDelete),
-            PresetName,
-            Gap,
-            Choice("Resize kernel:", ChoiceF::Kernel),
-            Num("Sharpen amount:", NumF::Amount),
-            Num("Sharpen radius:", NumF::Radius),
-            Num("Sharpen threshold:", NumF::Threshold),
-            Check("Clamp ringing (no halos from sharp kernels)", BoolF::Clamp),
-            Gap,
-            Note("Built-in presets are read-only. Make a copy to change one."),
-            Note("Click a name or a value to type it. Enter or a click elsewhere keeps it; Esc undoes."),
-            Note("Amount 0 turns sharpening off. Threshold skips smaller edges."),
-        ],
+        FILTERS_TAB => vec![PresetEditor],
         4 => vec![
             Choice("Sort by:", ChoiceF::Sort),
             Check("Descending", BoolF::SortDesc),
@@ -538,6 +566,12 @@ pub struct Dialog {
     pub capturing: Option<usize>,
     /// Typing a new name for the selected filter preset.
     pub renaming: bool,
+    /// The whole name is selected: the first key replaces it.
+    pub rename_fresh: bool,
+    /// First row of the preset list shown (the list scrolls by whole rows), and how many
+    /// rows fit in the window as last drawn.
+    pub preset_first: usize,
+    pub preset_fit: usize,
     /// A number field being typed into, and the text so far.
     pub num_edit: Option<(NumF, String)>,
     /// Page scroll, design px, and the most it can scroll on the current page.
@@ -590,13 +624,35 @@ impl Dialog {
     pub fn new(window: Arc<Window>, snapshot: Config, tab: usize) -> Option<Self> {
         let ctx = softbuffer::Context::new(window.clone()).ok()?;
         let surface = softbuffer::Surface::new(&ctx, window.clone()).ok()?;
-        Some(Self { window, _ctx: ctx, surface, tab, snapshot, cursor: (0.0, 0.0), hover: None, hover_fx: Vec::new(), hover_at: std::time::Instant::now(), capturing: None, renaming: false, num_edit: None, scroll: 0.0, scroll_max: 0.0, mica: false, card: None, card_hits: Vec::new(), card_hover: None, card_at: None, upd: Upd::Idle, upd_prev: Upd::Idle, upd_at: std::time::Instant::now(), hits: Vec::new(), drop: None })
+        Some(Self { window, _ctx: ctx, surface, tab, snapshot, cursor: (0.0, 0.0), hover: None, hover_fx: Vec::new(), hover_at: std::time::Instant::now(), capturing: None, renaming: false, rename_fresh: false, preset_first: 0, preset_fit: 8, num_edit: None, scroll: 0.0, scroll_max: 0.0, mica: false, card: None, card_hits: Vec::new(), card_hover: None, card_at: None, upd: Upd::Idle, upd_prev: Upd::Idle, upd_at: std::time::Instant::now(), hits: Vec::new(), drop: None })
     }
 
     /// Scroll the page by `dy` design px.
     pub fn scroll_by(&mut self, dy: f32) {
         self.scroll = (self.scroll + dy).clamp(0.0, self.scroll_max);
         self.window.request_redraw();
+    }
+
+    /// True when (x, y) is over the preset list.
+    pub fn in_preset_list(&self, x: f32, y: f32) -> bool {
+        self.hits.iter().any(|h| h.act == Act::PresetList && x >= h.x0 && x < h.x1 && y >= h.y0 && y < h.y1)
+    }
+
+    /// Scroll the preset list by `rows`, within its length.
+    pub fn scroll_presets(&mut self, rows: i32, cfg: &Config) {
+        let max = preset_rows(cfg).len().saturating_sub(self.preset_fit);
+        self.preset_first = (self.preset_first as i32 + rows).clamp(0, max as i32) as usize;
+        self.window.request_redraw();
+    }
+
+    /// Scroll the preset list so preset `i` shows.
+    pub fn reveal_preset(&mut self, i: usize, cfg: &Config) {
+        let Some(r) = preset_rows(cfg).iter().position(|x| *x == PresetRow::Preset(i)) else { return };
+        if r < self.preset_first {
+            self.preset_first = r;
+        } else if r >= self.preset_first + self.preset_fit {
+            self.preset_first = r + 1 - self.preset_fit;
+        }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Act> {
@@ -644,11 +700,15 @@ impl Dialog {
         let upd_mix = (upd_t / UPD_FADE).min(1.0);
         // the throbber turns, and a fade runs, only on the General page
         let moving = moving || (self.tab == 0 && (upd_mix < 1.0 || self.upd == Upd::Checking));
+        self.preset_fit = drawing::preset_fit(w as f32, h as f32, sf);
         let st = DrawState {
             tab: self.tab,
             fx: &fx,
             capturing: self.capturing,
             renaming: self.renaming,
+            rename_fresh: self.rename_fresh,
+            preset_first: self.preset_first,
+            preset_fit: self.preset_fit,
             num_edit: self.num_edit.as_ref().map(|(f, s)| (*f, s.as_str())),
             scroll: self.scroll,
             upd: (&self.upd, &self.upd_prev, upd_mix, upd_t),
