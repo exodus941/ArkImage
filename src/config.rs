@@ -325,6 +325,10 @@ impl Config {
         return pick_dir();
         #[cfg(not(windows))]
         {
+            // A test copy keeps its own settings, lock and socket (it joined the user's app before).
+            if let Some(d) = std::env::var_os("ARKIMAGE_CONFIG_DIR") {
+                return PathBuf::from(d);
+            }
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(d) = exe.parent() {
                     if d.join("ArkImage.ini").exists() {

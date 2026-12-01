@@ -214,7 +214,7 @@ pub(super) fn draw_bottom(c: &mut Canvas, mut t: Option<&mut Text>, s: &State, h
         }
     }
     t.face(crate::text::Face::Medium);
-    for &(id, off, _, tip) in &buttons {
+    for &(id, _, _, tip) in &buttons {
         let a = s.tip_amt(id);
         if a <= 0.0 {
             continue;
@@ -222,12 +222,11 @@ pub(super) fn draw_bottom(c: &mut Canvas, mut t: Option<&mut Text>, s: &State, h
         let px = 12.0 * sf;
         // the shortcut follows the label in brackets, one space on, in a fainter grey
         let key = tip_key(id);
-        let key = if key.is_empty() { String::new() } else { format!(" ({key})") };
+        let key = if key.is_empty() { String::new() } else { format!(" ({})", crate::app::key_names(key)) };
         let tw = t.width(tip, px);
         let w = (tw + t.width(&key, px) + 2.0 * TIP_PAD * sf).round();
         let h = (TIP_H * sf).round();
-        let x = (at(off) - w / 2.0).round().clamp(0.0, (c.w as f32 - w).max(0.0));
-        let y = (cy - PLATE * sf / 2.0 - TIP_GAP * sf - h).round();
+        let (x, y) = crate::ui::tip_spot(s.cursor.0, s.cursor.1, w, h, c.w as f32, c.h as f32, sf);
         c.fill_rrect(x, y, w, h, 8.0 * sf, 0x101010, 0.92 * a);
         let lh = t.line_height(px);
         let col = mix(0x101010, 0xF0F0F0, (a * 255.0) as u32);

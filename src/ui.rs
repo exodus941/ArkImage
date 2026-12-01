@@ -69,6 +69,19 @@ pub fn cap_mid(t: &mut Text, face: Face, top: f32, (px, lh): (f32, f32)) -> f32 
     base - cap / 2.0
 }
 
+/// Where a tooltip of `w` x `h` goes beside the cursor (`cx`, `cy`), as in ArkVid: 8 px up
+/// and to the left of the hotspot, so the arrow never covers it; to the right where the
+/// left edge would cut it, below the 32 px arrow where the top edge would; then kept 8 px
+/// inside a `cw` x `ch` window. Physical px.
+pub fn tip_spot(cx: f32, cy: f32, w: f32, h: f32, cw: f32, ch: f32, sf: f32) -> (f32, f32) {
+    let (gap, edge, arrow) = (8.0 * sf, 8.0 * sf, 32.0 * sf);
+    let left = cx - gap - w;
+    let x = if left >= edge || cx + gap + w > cw - edge { left } else { cx + gap };
+    let above = cy - gap - h;
+    let y = if above >= edge { above } else { cy + arrow };
+    (x.clamp(edge, (cw - w - edge).max(edge)).round(), y.clamp(0.0, (ch - h).max(0.0)).round())
+}
+
 pub fn width(t: &mut Text, face: Face, s: &str, px: f32) -> f32 {
     let prev = t.face(face);
     let w = t.width(s, px);
@@ -138,7 +151,15 @@ fn frost(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, tint
     // those pixels, and nothing when there are none.
     // Glass that carries something drawn over it (text, a panel) blurs too: kept sharp,
     // the start screen's text showed through the Close All card (user's screenshot).
-    let plain = |p: u32| !crate::render::is_hole(p) && (!crate::render::is_glass(p) || crate::render::glass_left(p) < 255 || p & 0xFF_FFFF != 0);
+    // So does interface drawn over the GPU layer (a hole that carries colour): on the Mac a
+    // lone window draws on the GPU, and the start screen's text there showed sharp too.
+    let plain = |p: u32| {
+        if crate::render::is_hole(p) {
+            p & 0xFF != 0
+        } else {
+            !crate::render::is_glass(p) || crate::render::glass_left(p) < 255 || p & 0xFF_FFFF != 0
+        }
+    };
     let (mut bx0, mut by0, mut bx1, mut by1) = (usize::MAX, usize::MAX, 0, 0);
     for py in y0..y1 {
         let row = &c.buf[py * c.w + x0..py * c.w + x1];
@@ -166,6 +187,8 @@ fn frost(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, tint
     }
     let kept = any_plain && KEPT.with(|k| k.borrow().0 == key && k.borrow().1.len() == sw * sh * 4);
     let mut v = if kept { KEPT.with(|k| std::mem::take(&mut k.borrow_mut().1)) } else { vec![0f32; sw * sh * 4] };
+    // see-through pixels in the box are holes (the GPU layer) rather than window glass
+    let holes = any_plain && (sy0..sy1).any(|yy| c.buf[yy * c.w + sx0..yy * c.w + sx1].iter().any(|&p| crate::render::is_hole(p)));
     if !kept {
         for yy in 0..sh {
             for xx in 0..sw {
@@ -176,6 +199,14 @@ fn frost(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, tint
                 v[i + 1] = (p >> 8 & 0xFF) as f32;
                 v[i + 2] = (p & 0xFF) as f32;
                 v[i + 3] = if crate::render::is_glass(p) { crate::render::glass_left(p) as f32 } else { 0.0 };
+                if crate::render::is_hole(p) {
+                    // premultiplied interface colour, and how much of the layer shows
+                    let q = crate::render::pm(p);
+                    v[i] = q[0];
+                    v[i + 1] = q[1];
+                    v[i + 2] = q[2];
+                    v[i + 3] = 255.0 - q[3];
+                }
             }
         }
     }
@@ -211,6 +242,21 @@ fn frost(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, tint
             let blurred = any_plain && px >= sx0 && px < sx1 && py >= sy0 && py < sy1;
             let out = if crate::render::is_glass(orig) && !blurred {
                 mix(orig, 0, ka)
+            } else if holes && blurred {
+                // over the GPU layer: the interface drawn there blurred here, the layer under
+                // it blurred by the GPU (class BLUR_CARD), the tint over both
+                let j = ((py - sy0) * sw + px - sx0) * 4;
+                let s = v[j + 3].clamp(0.0, 255.0);
+                // the tint mixed in here, then one rounding: a hole keeps 5/6/5 bits of
+                // colour, so a 4x4 ordered dither breaks the smooth blur's steps (they showed
+                // as contour lines behind the Close All card)
+                let k = ka as f32 / 255.0;
+                let t = |sh: u32| ((tint >> sh) & 0xFF) as f32 * k;
+                let a = (255.0 - s) * (1.0 - k) + 255.0 * k;
+                const BAYER: [f32; 16] = [0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0];
+                let d = (BAYER[(py & 3) * 4 + (px & 3)] / 16.0 - 0.47) * 8.2;
+                let ch = |i: usize, sh: u32| v[j + i] * (1.0 - k) + t(sh) + if a < 254.5 { d } else { 0.0 };
+                crate::render::from_pm([ch(0, 16), ch(1, 8), ch(2, 0), a], if a < 254.5 { crate::render::BLUR_CARD } else { 0 })
             } else if crate::render::is_hole(orig) {
                 // over the GPU image layer: the GPU blurs the layer, the tint goes over it
                 mix(crate::render::hole_with_class(orig, crate::render::BLUR_CARD), tint, ka)
@@ -221,7 +267,8 @@ fn frost(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, tint
                 // glass left after the blur stays glass, darkened as bare glass is
                 if q(3) >= 1 { mix(crate::render::glass_px(q(3), rgb), 0, ka) } else { mix(rgb, tint, ka) }
             };
-            let plain_px = blurred && !crate::render::is_hole(orig);
+            // a hole blurred with the interface over it depends on its place too
+            let plain_px = blurred && (holes || !crate::render::is_hole(orig));
             c.buf[i] = if cov >= 1.0 { out } else { mix(orig, out, (cov * 255.0) as u32) };
             // a plain pixel's result depends on the blur at its place, not on its value
             last = (orig, out, cov >= 1.0 && !plain_px);
@@ -596,5 +643,24 @@ mod tests {
                 assert_eq!(&fit_middle(&mut t, f, l, bpx, w - 2.0 * d(PAD)), l, "sf {sf}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tip_tests {
+    use super::tip_spot;
+
+    /// Every corner of the window: the tooltip stays 8 px inside it, never cut.
+    #[test]
+    fn tip_stays_inside() {
+        let (cw, ch, sf) = (1760.0, 1264.0, 2.0);
+        let (w, h) = (600.0, 48.0);
+        for (cx, cy) in [(0.0, 0.0), (cw, 0.0), (0.0, ch), (cw, ch), (cw / 2.0, ch / 2.0), (10.0, 600.0), (1750.0, 20.0)] {
+            let (x, y) = tip_spot(cx, cy, w, h, cw, ch, sf);
+            assert!(x >= 16.0 && x + w <= cw - 16.0, "x {x} for cursor {cx},{cy}");
+            assert!(y >= 0.0 && y + h <= ch, "y {y} for cursor {cx},{cy}");
+        }
+        // mid-window: up and to the left of the hotspot, 8 px clear
+        assert_eq!(tip_spot(900.0, 600.0, w, h, cw, ch, sf), (900.0 - 16.0 - w, 600.0 - 16.0 - h));
     }
 }

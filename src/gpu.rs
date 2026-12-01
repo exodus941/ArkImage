@@ -529,7 +529,7 @@ fn resample2d(v: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb, round(a * 255.0) / 255.0);
 }
 
-struct S { amount: f32, thr: f32, r: f32, p: f32, k: array<vec4<f32>, 5> };
+struct S { amount: f32, thr: f32, r: f32, p: f32, k: array<vec4<f32>, 6> };
 @group(0) @binding(2) var<uniform> su: S;
 fn kw(i: i32) -> f32 { return su.k[i / 4][i % 4]; }
 
@@ -1243,6 +1243,9 @@ pub struct Hq {
     pub y: i64,
     /// The view transform it is shown with (`w` x `h` is the shown, rotated size).
     pub xf: Xform,
+    /// Screen space: only this part of the image (x, y, w, h in unrotated image px) is
+    /// resized to `w` x `h`, so zooms past 4x and huge results keep their filters.
+    pub crop: Option<[u32; 4]>,
 }
 
 /// Rotation (clockwise quarter turns), flips, Negative, Gamma: decode::transform's steps,
@@ -1306,6 +1309,30 @@ impl Xform {
             }
         }
         *self
+    }
+
+    /// A rectangle of the shown (turned) image, `bw` x `bh`, as the unrotated image's
+    /// rectangle: x, y, w, h. The compositor's `unrotate`, on the corners.
+    pub fn unrotate_rect(&self, x0: f64, y0: f64, x1: f64, y1: f64, bw: f64, bh: f64) -> [u32; 4] {
+        let un = |x: f64, y: f64| {
+            let (mut tx, mut ty) = (x, y);
+            if self.flip_h {
+                tx = bw - tx;
+            }
+            if self.flip_v {
+                ty = bh - ty;
+            }
+            match self.rot % 4 {
+                1 => (ty, bw - tx),
+                2 => (bw - tx, bh - ty),
+                3 => (bh - ty, tx),
+                _ => (tx, ty),
+            }
+        };
+        let (a, b) = (un(x0, y0), un(x1, y1));
+        let (ux0, ux1) = (a.0.min(b.0).max(0.0), a.0.max(b.0));
+        let (uy0, uy1) = (a.1.min(b.1).max(0.0), a.1.max(b.1));
+        [ux0.round() as u32, uy0.round() as u32, (ux1 - ux0).round().max(1.0) as u32, (uy1 - uy0).round().max(1.0) as u32]
     }
 
     fn swaps(&self) -> bool {
@@ -1541,8 +1568,27 @@ impl GpuWin {
             _ => 3.0,
         };
         let _ = support;
-        let src = t.tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: 0, mip_level_count: Some(1), ..Default::default() });
         let mut enc = g.device.create_command_encoder(&Default::default());
+        // screen space: copy out the part on screen (image px, over the texture's shrink)
+        let crop_tex;
+        let (src_tex, tw, th) = match q.crop {
+            Some([x, y, w, h]) => {
+                let k = t.shrink.max(1.0);
+                let x0 = ((x as f64 / k).floor() as u32).min(t.w - 1);
+                let y0 = ((y as f64 / k).floor() as u32).min(t.h - 1);
+                let x1 = (((x + w) as f64 / k).ceil() as u32).clamp(x0 + 1, t.w);
+                let y1 = (((y + h) as f64 / k).ceil() as u32).clamp(y0 + 1, t.h);
+                crop_tex = g.texture(x1 - x0, y1 - y0, 1, t.tex.format(), wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &t.tex, mip_level: 0, origin: wgpu::Origin3d { x: x0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    crop_tex.as_image_copy(),
+                    wgpu::Extent3d { width: x1 - x0, height: y1 - y0, depth_or_array_layers: 1 },
+                );
+                (&crop_tex, x1 - x0, y1 - y0)
+            }
+            None => (&t.tex, t.w, t.h),
+        };
+        let src = src_tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: 0, mip_level_count: Some(1), ..Default::default() });
         let axis_code = if (18..=21).contains(&(q.kernel & 0x7F)) { 7 | (q.kernel & 0x80) } else { q.kernel };
         // the library's order for 8-bit images: vertical first, then horizontal; an axis
         // that keeps its size is skipped, as there
@@ -1589,16 +1635,16 @@ impl GpuWin {
         // res2d's filters: one 2D pass. EASU and the pixel rules shrink as Area; EWA past
         // 2x reduction gets an Area pass to twice the target first (as res2d::resize)
         let mode = q.kernel & 0x7F;
-        let two_d = (18..=21).contains(&mode) && (mode == 19 || (uw >= t.w && uh >= t.h));
+        let two_d = (18..=21).contains(&mode) && (mode == 19 || (uw >= tw && uh >= th));
         let (aw, ah) = if !two_d {
             (uw, uh)
-        } else if mode == 19 && (t.w > 2 * uw || t.h > 2 * uh) {
-            ((2 * uw).min(t.w), (2 * uh).min(t.h))
+        } else if mode == 19 && (tw > 2 * uw || th > 2 * uh) {
+            ((2 * uw).min(tw), (2 * uh).min(th))
         } else {
-            (t.w, t.h)
+            (tw, th)
         };
-        let (n1, n2) = if first_horiz { ((t.w, aw), (t.h, ah)) } else { ((t.h, ah), (t.w, aw)) };
-        let (mut cur_v, mut cur_w, mut cur_h) = (None::<(wgpu::Texture, wgpu::TextureView)>, t.w, t.h);
+        let (n1, n2) = if first_horiz { ((tw, aw), (th, ah)) } else { ((th, ah), (tw, aw)) };
+        let (mut cur_v, mut cur_w, mut cur_h) = (None::<(wgpu::Texture, wgpu::TextureView)>, tw, th);
         let mut lut_left = lut;
         for (k, (in_size, out_size)) in [n1, n2].into_iter().enumerate() {
             let horiz = (k == 0) == first_horiz;
@@ -1644,7 +1690,7 @@ impl GpuWin {
         }
         let (out, out_v) = cur_v.unwrap_or_else(|| {
             let d = g.texture(uw, uh, 1, LAYER_FMT, usage | wgpu::TextureUsages::COPY_DST);
-            enc.copy_texture_to_texture(t.tex.as_image_copy(), d.as_image_copy(), wgpu::Extent3d { width: uw, height: uh, depth_or_array_layers: 1 });
+            enc.copy_texture_to_texture(src_tex.as_image_copy(), d.as_image_copy(), wgpu::Extent3d { width: uw, height: uh, depth_or_array_layers: 1 });
             let v = d.create_view(&Default::default());
             (d, v)
         });
@@ -1654,8 +1700,10 @@ impl GpuWin {
             let mut kv: Vec<f32> = (0..=2 * r).map(|i| (-(i as f32 - r as f32).powi(2) / (2.0 * q.sigma * q.sigma)).exp()).collect();
             let sum: f32 = kv.iter().sum();
             kv.iter_mut().for_each(|v| *v /= sum);
-            kv.resize(20, 0.0);
-            let mut u = vec![q.amount, q.threshold as f32, r.min(9) as f32, 0.0];
+            // 24 taps hold radius 4.00 (sigma 4: half-width ceil(2.5 x 4) = 10, 21 taps); at
+            // 20 a 21-tap kernel was cut and drawn off-centre
+            kv.resize(24, 0.0);
+            let mut u = vec![q.amount, q.threshold as f32, r.min(11) as f32, 0.0];
             u.extend_from_slice(&kv);
             let su = g.uniform(&f32s(&u));
             let tmp = g.texture(uw, uh, 1, wgpu::TextureFormat::Rgba32Float, usage);

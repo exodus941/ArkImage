@@ -16,7 +16,7 @@ use crate::text::Text;
 mod drawing;
 use drawing::{draw, dropdown, DrawState};
 
-pub const W: f64 = 880.0;
+pub const W: f64 = 928.0;
 pub const H: f64 = 600.0;
 
 /// RGB to hue (0..360), saturation and brightness (0..100), as ArkVid's subtitle colour.
@@ -118,11 +118,68 @@ pub const FILTERS_TAB: usize = 3;
 pub const PRESET_ROW: f32 = 32.0;
 
 /// Help under the preset fields.
-pub const PRESET_NOTES: [&str; 3] = [
-    "Built-in presets are locked: clone one to change it. Double-click your own to rename it.",
-    "Drag a slider, or click a value to type it. Esc undoes.",
-    "Amount 0 turns sharpening off. Halo prevention and grain smoothing keep edges clean.",
-];
+/// The hold-to-compare buttons under the preset fields, in order.
+pub const AB_LABELS: [&str; 3] = ["Unfiltered", "Last kernel", "Last value"];
+
+/// Help under the compare buttons, one line each at the fields' width.
+pub const PRESET_NOTES: [&str; 2] = ["Built-in presets are locked: clone one to change it.", "Double-click yours to rename it. Click a value to type it."];
+
+/// The value `f` had when Settings opened, if it differs now (the undo button's value).
+/// A preset field counts only on the same preset, by place and name.
+pub fn undo_value(f: NumF, c: &Config, snap: &Config) -> Option<i64> {
+    let mut s = snap.clone();
+    s.filter = c.filter;
+    if f.preset_field() {
+        let nb = crate::filters::builtin_count();
+        let i = (c.filter as usize).checked_sub(nb)?;
+        if s.filter_presets.get(i)?.name != c.filter_presets.get(i)?.name {
+            return None;
+        }
+    }
+    let v = f.spec(&s).0;
+    (v != f.spec(c).0).then_some(v)
+}
+
+/// The preset fields a value change can name, with their labels on the page.
+const AB_FIELDS: [(NumF, &str); 5] = [(NumF::Halo, "Halo prevention"), (NumF::Amount, "Sharpening"), (NumF::Radius, "Radius"), (NumF::Threshold, "Threshold"), (NumF::Grain, "Grain smoothing")];
+
+/// One compare button's words: its tooltip, and while held, what it shows against
+/// what is selected. `from` is the preset it shows (None: the button is off).
+pub fn ab_text(c: &Config, which: usize, from: Option<&crate::filters::Preset>, image: bool) -> (String, String) {
+    let now = crate::filters::get(&c.filter_presets, c.filter);
+    // the name without its note: "Eagle (pixel art)" is "Eagle", so the caption fits a line
+    let kname = |k: u8| crate::filters::KERNELS.get(k as usize).copied().unwrap_or("?").split(" (").next().unwrap_or("?").to_string();
+    // a field's shown value in a preset, via a copy of the settings holding it
+    let shown = |f: NumF, p: &crate::filters::Preset| {
+        let mut cc = c.clone();
+        if let Some(q) = user_preset(&mut cc) {
+            *q = p.clone();
+        }
+        f.show(&cc)
+    };
+    let (Some(from), true) = (from, image) else {
+        let tip = match which {
+            _ if !image => "Open an image to compare.",
+            1 => "Change the kernel to compare with the one before.",
+            _ => "Change a value to compare with the one before.",
+        };
+        return (tip.to_string(), String::new());
+    };
+    match which {
+        0 => ("Hold to see the image unfiltered.".into(), format!("Now showing unfiltered against {} ({}) (current).", now.name, kname(now.kernel))),
+        1 => {
+            let (a, b) = (kname(from.kernel), kname(now.kernel));
+            (format!("Hold to see the image with {a}, the kernel before."), format!("Now showing {a} against {b} (current)."))
+        }
+        _ => {
+            let f = AB_FIELDS.iter().find(|(f, _)| shown(*f, from) != shown(*f, &now));
+            let Some((f, label)) = f else { return ("Hold to see the value before.".into(), "Now showing the value before".into()) };
+            let (a, b) = (shown(*f, from), shown(*f, &now));
+            // the label once: "Halo prevention 0% against Halo prevention 100%" ran past the panel
+            (format!("Hold to see the image with {label} {a}, the value before."), format!("Now showing {label} {a} against {b} (current)."))
+        }
+    }
+}
 
 /// One row of the preset list.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -422,6 +479,10 @@ pub enum Act {
     PresetList,
     /// Press and drag a preset field's slider.
     Slide(NumF),
+    /// Hold to compare: 0 unfiltered, 1 the previous kernel, 2 the previous value.
+    AbHold(u8),
+    /// The undo button inside a changed value box: back to the value Settings opened with.
+    NumUndo(NumF),
     /// Start typing a value into a number field.
     NumEdit(NumF),
     KeyToggle(usize),
@@ -566,6 +627,14 @@ pub struct Dialog {
     pub capturing: Option<usize>,
     /// Typing a new name for the selected filter preset.
     pub renaming: bool,
+    /// Hold-to-compare buttons: which may be held, and which is held now.
+    pub ab_on: [bool; 3],
+    pub ab_held: Option<u8>,
+    /// The user preset whose Delete waits for its check (delete) or cross (keep).
+    pub del_confirm: Option<usize>,
+    /// Each button's tooltip, and the caption while one is held.
+    pub ab_tips: [String; 3],
+    pub ab_caption: String,
     /// The whole name is selected: the first key replaces it.
     pub rename_fresh: bool,
     /// First row of the preset list shown (the list scrolls by whole rows), and how many
@@ -624,7 +693,7 @@ impl Dialog {
     pub fn new(window: Arc<Window>, snapshot: Config, tab: usize) -> Option<Self> {
         let ctx = softbuffer::Context::new(window.clone()).ok()?;
         let surface = softbuffer::Surface::new(&ctx, window.clone()).ok()?;
-        Some(Self { window, _ctx: ctx, surface, tab, snapshot, cursor: (0.0, 0.0), hover: None, hover_fx: Vec::new(), hover_at: std::time::Instant::now(), capturing: None, renaming: false, rename_fresh: false, preset_first: 0, preset_fit: 8, num_edit: None, scroll: 0.0, scroll_max: 0.0, mica: false, card: None, card_hits: Vec::new(), card_hover: None, card_at: None, upd: Upd::Idle, upd_prev: Upd::Idle, upd_at: std::time::Instant::now(), hits: Vec::new(), drop: None })
+        Some(Self { window, _ctx: ctx, surface, tab, snapshot, cursor: (0.0, 0.0), hover: None, hover_fx: Vec::new(), hover_at: std::time::Instant::now(), capturing: None, renaming: false, ab_on: [false; 3], ab_held: None, del_confirm: None, ab_tips: Default::default(), ab_caption: String::new(), rename_fresh: false, preset_first: 0, preset_fit: 8, num_edit: None, scroll: 0.0, scroll_max: 0.0, mica: false, card: None, card_hits: Vec::new(), card_hover: None, card_at: None, upd: Upd::Idle, upd_prev: Upd::Idle, upd_at: std::time::Instant::now(), hits: Vec::new(), drop: None })
     }
 
     /// Scroll the page by `dy` design px.
@@ -653,6 +722,14 @@ impl Dialog {
         } else if r >= self.preset_first + self.preset_fit {
             self.preset_first = r + 1 - self.preset_fit;
         }
+    }
+
+    /// The page's number fields as drawn: (top, left, field).
+    pub fn num_fields(&self) -> Vec<(f32, f32, NumF)> {
+        self.hits.iter().filter_map(|h| match h.act {
+            Act::NumEdit(f) => Some((h.y0, h.x0, f)),
+            _ => None,
+        }).collect()
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Act> {
@@ -706,6 +783,14 @@ impl Dialog {
             fx: &fx,
             capturing: self.capturing,
             renaming: self.renaming,
+            ab_on: self.ab_on,
+            ab_held: self.ab_held,
+            ab_tips: &self.ab_tips,
+            ab_caption: &self.ab_caption,
+            cursor: self.cursor,
+            del_confirm: self.del_confirm,
+            snapshot: &self.snapshot,
+            ab_tip: std::cell::Cell::new(None),
             rename_fresh: self.rename_fresh,
             preset_first: self.preset_first,
             preset_fit: self.preset_fit,
@@ -727,7 +812,7 @@ impl Dialog {
             }
             .clamp(0.0, 1.0);
             let under = (a < 1.0).then(|| c.buf.to_vec());
-            let moving = dropdown(&mut c, t, cfg, d, sf);
+            let moving = dropdown(&mut c, t, cfg, d, sf, self.cursor);
             if let Some(under) = under {
                 let m = (a * 255.0) as u32;
                 for (p, u0) in c.buf.iter_mut().zip(under) {

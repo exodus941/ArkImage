@@ -78,8 +78,8 @@ pub struct Preset {
 }
 
 pub const AMOUNT_MAX: u16 = 400;
-pub const RADIUS_MIN: u16 = 30;
-pub const RADIUS_MAX: u16 = 300;
+pub const RADIUS_MIN: u16 = 25;
+pub const RADIUS_MAX: u16 = 400;
 pub const THRESHOLD_MAX: u8 = 64;
 pub const HALO_MAX: u8 = 100;
 pub const GRAIN_MAX: u8 = 100;

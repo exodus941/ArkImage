@@ -76,6 +76,59 @@ pub enum MenuEntry {
 
 /// Hide a shown window from the screen without hiding it from the system (DWM cloak),
 /// so it can paint its first frame unseen.
+/// Fade a window to `to` (0-1) over `secs`: a layered window, its alpha stepped every
+/// 16 ms on a thread. A newer fade stops an older one. At 1 the layered style goes,
+/// so the window draws as before.
+#[cfg(windows)]
+fn fade_window(w: &Window, to: f32, secs: f32) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    static GEN: AtomicU32 = AtomicU32::new(0);
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(h: isize, i: i32) -> isize;
+        fn SetWindowLongPtrW(h: isize, i: i32, v: isize) -> isize;
+        fn SetLayeredWindowAttributes(h: isize, key: u32, alpha: u8, flags: u32) -> i32;
+        fn GetLayeredWindowAttributes(h: isize, key: *mut u32, alpha: *mut u8, flags: *mut u32) -> i32;
+    }
+    const WS_EX_LAYERED: isize = 0x0008_0000;
+    const LWA_ALPHA: u32 = 2;
+    let Ok(h) = w.window_handle() else { return };
+    let RawWindowHandle::Win32(h) = h.as_raw() else { return };
+    let hwnd = h.hwnd.get();
+    let g = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || unsafe {
+        let ex = GetWindowLongPtrW(hwnd, -20);
+        let mut from = 1.0f32;
+        if ex & WS_EX_LAYERED != 0 {
+            let (mut k, mut a, mut f) = (0u32, 255u8, 0u32);
+            if GetLayeredWindowAttributes(hwnd, &mut k, &mut a, &mut f) != 0 && f & LWA_ALPHA != 0 {
+                from = a as f32 / 255.0;
+            }
+        } else {
+            SetWindowLongPtrW(hwnd, -20, ex | WS_EX_LAYERED);
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
+        let t0 = std::time::Instant::now();
+        loop {
+            if GEN.load(Ordering::SeqCst) != g {
+                return;
+            }
+            let k = (t0.elapsed().as_secs_f32() / secs.max(0.001)).min(1.0);
+            let a = from + (to - from) * k;
+            SetLayeredWindowAttributes(hwnd, 0, (a * 255.0).round() as u8, LWA_ALPHA);
+            if k >= 1.0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        if to >= 1.0 && GEN.load(Ordering::SeqCst) == g {
+            let ex = GetWindowLongPtrW(hwnd, -20);
+            SetWindowLongPtrW(hwnd, -20, ex & !WS_EX_LAYERED);
+        }
+    });
+}
+
 #[cfg(windows)]
 fn cloak(w: &Window, on: bool) {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -430,6 +483,42 @@ const HELP: &[(&str, &str)] = &[
 ];
 
 #[derive(Clone, Copy)]
+/// The on-screen part of an enlarged image, for filtering in screen space: source px
+/// (shown orientation, whole px, 8 px of margin for the kernels) and where its resized
+/// copy lands (target px). None when the whole image fits the 4x / 40 MP limits.
+struct ViewCrop {
+    sx0: f64,
+    sy0: f64,
+    sx1: f64,
+    sy1: f64,
+    x: i64,
+    y: i64,
+    w: u32,
+    h: u32,
+}
+
+fn view_crop(l: &Layout, cw: f64, ch: f64) -> Option<ViewCrop> {
+    if l.z <= 4.0 && l.sw * l.sh <= 40e6 {
+        return None;
+    }
+    let (bw, bh) = ((l.sw / l.z).round(), (l.sh / l.z).round());
+    const M: f64 = 8.0;
+    let sx0 = ((-l.ox).max(0.0) / l.z).floor() - M;
+    let sy0 = ((-l.oy).max(0.0) / l.z).floor() - M;
+    let sx1 = ((cw - l.ox) / l.z).ceil() + M;
+    let sy1 = ((ch - l.oy) / l.z).ceil() + M;
+    let (sx0, sy0, sx1, sy1) = (sx0.max(0.0), sy0.max(0.0), sx1.min(bw), sy1.min(bh));
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return None;
+    }
+    let x = (l.ox + sx0 * l.z).round() as i64;
+    let y = (l.oy + sy0 * l.z).round() as i64;
+    let w = ((l.ox + sx1 * l.z).round() as i64 - x).max(1) as u32;
+    let h = ((l.oy + sy1 * l.z).round() as i64 - y).max(1) as u32;
+    Some(ViewCrop { sx0, sy0, sx1, sy1, x, y, w, h })
+}
+
+#[derive(Clone, Copy)]
 struct Layout {
     z: f64,
     ox: f64,
@@ -748,6 +837,18 @@ pub struct App {
     hsb_drag: Option<(settings::NumF, f32, f32, bool, f32)>,
     /// Dragging a preset field's slider: the field and its track (x0, width), physical px.
     slide_drag: Option<(settings::NumF, f32, f32)>,
+    /// Settings is faded out while the image is dragged.
+    settings_faded: bool,
+    /// Hold to compare: the preset shown while a compare button is held.
+    ab_hold: Option<crate::filters::Preset>,
+    /// The selected preset (index, copy) before its last kernel change, and before its
+    /// last value change; a drag counts once, from press to release.
+    ab_kernel: Option<(u8, crate::filters::Preset)>,
+    ab_value: Option<(u8, crate::filters::Preset)>,
+    /// The preset when typing into a number field began.
+    num_edit_from: Option<crate::filters::Preset>,
+    /// The preset when the slider drag began.
+    slide_from: Option<crate::filters::Preset>,
     /// The last click on a preset row and when: a second click on a user preset renames it.
     preset_click: Option<(usize, Instant)>,
     /// The binding whose action menu is open: (keyboard slot?, index).
@@ -1005,6 +1106,12 @@ impl App {
             num_fresh: false,
             hsb_drag: None,
             slide_drag: None,
+            settings_faded: false,
+            ab_hold: None,
+            ab_kernel: None,
+            ab_value: None,
+            num_edit_from: None,
+            slide_from: None,
             preset_click: None,
             pending_bind: None,
             exif_flag: sh.exif_flag.clone(),
@@ -2427,6 +2534,7 @@ impl App {
                     x: 0,
                     y: 0,
                     xf: Default::default(),
+                    crop: None,
                 };
                 // the processor uses the selected preset; set it for this case
                 let _ = &cpu;
@@ -2524,7 +2632,7 @@ impl App {
             let mut cpu = render::resize_h(&shown, sw, sh, p.resize_code(interp), p.halo_f());
             render::sharpen(&mut cpu, p.amount as f32 / 100.0, p.radius as f32 / 100.0, p.threshold);
             render::smooth_grain(&mut cpu, p.grain);
-            let q = crate::gpu::Hq { key: 0xBEEF ^ n as u64, w: sw, h: sh, kernel: p.resize_code(interp), amount: p.amount as f32 / 100.0, sigma: p.radius as f32 / 100.0, threshold: p.threshold, halo: p.halo_f(), grain: p.grain, x: 0, y: 0, xf };
+            let q = crate::gpu::Hq { key: 0xBEEF ^ n as u64, w: sw, h: sh, kernel: p.resize_code(interp), amount: p.amount as f32 / 100.0, sigma: p.radius as f32 / 100.0, threshold: p.threshold, halo: p.halo_f(), grain: p.grain, x: 0, y: 0, xf, crop: None };
             let raw = self.gpu.as_mut().map(|g| g.hq_readback(self.base_gen as u64, &base, &q)).unwrap_or_default();
             let (uw, uh) = if rot % 2 == 1 { (sh, sw) } else { (sw, sh) };
             let Some(un) = RgbaImage::from_raw(uw, uh, raw) else { eprintln!("selftest xf {xf:?}: readback failed"); continue };
@@ -2569,6 +2677,7 @@ impl App {
             anim_speed: self.anim_speed,
             anim_fps: self.anim_fps(),
             page_drag: None,
+            cursor: (0.0, 0.0),
             archive: false,
             rtl: false,
             flip_h: false,
@@ -2873,15 +2982,27 @@ impl App {
             self.gpu_img = Some((l.ox + dx_new, l.oy, l.z, smooth));
             // settled: the full-quality shrink (and sharpening), as the processor does it
             let preset = self.preset();
-            let up_sharp = (preset.amount > 0 || preset.grain > 0 || preset.enlarges(self.cfg.interp)) && preset.smooth() && l.z <= 4.0 && l.sw * l.sh <= 40e6;
+            let filtered = (preset.amount > 0 || preset.grain > 0 || preset.enlarges(self.cfg.interp)) && preset.smooth();
+            // past 4x or 40 MP, only the part on screen is filtered (screen space)
+            let crop = (l.z > 1.001 && filtered).then(|| view_crop(&l, c.w as f64, c.h as f64)).flatten();
+            let up_sharp = filtered && (crop.is_some() || (l.z <= 4.0 && l.sw * l.sh <= 40e6));
             // a playing animation draws its frames from their mipmaps: the full-quality
             // shrink for every frame cost 38% CPU on a 30 fps Lottie
             let playing = self.next_frame_at.is_some();
             if slide_at.is_none() && self.pinch_at.is_none() && !playing && (l.z < 0.999 || (l.z > 1.001 && up_sharp)) {
-                let (sw, sh) = ((l.sw.round() as u32).max(1), (l.sh.round() as u32).max(1));
-                let fp = preset.fingerprint(self.cfg.interp);
+                let (mut sw, mut sh) = ((l.sw.round() as u32).max(1), (l.sh.round() as u32).max(1));
+                let (mut hx, mut hy) = (l.ox.round() as i64, l.oy.round() as i64);
+                let mut fp = preset.fingerprint(self.cfg.interp);
                 let xf = self.gpu_xf();
                 let xk = xf.rot as u64 | (xf.flip_h as u64) << 2 | (xf.flip_v as u64) << 3 | (xf.negative as u64) << 4 | (xf.gamma as u64) << 5;
+                // screen space: the on-screen part, in unrotated image px
+                let mut src_crop = None;
+                if let Some(v) = crop {
+                    let (bw, bh) = (l.sw / l.z, l.sh / l.z);
+                    src_crop = Some(xf.unrotate_rect(v.sx0, v.sy0, v.sx1, v.sy1, bw, bh));
+                    (sw, sh, hx, hy) = (v.w, v.h, v.x, v.y);
+                    fp ^= (v.sx0 as u64).wrapping_mul(0x9E37_79B1) ^ (v.sy0 as u64).rotate_left(29) ^ 0xC809;
+                }
                 let key = (self.base_gen as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (sw as u64) << 40 ^ (sh as u64) << 20 ^ fp.rotate_left(7) ^ xk << 58;
                 self.gpu_hq = Some(crate::gpu::Hq {
                     key,
@@ -2893,9 +3014,10 @@ impl App {
                     threshold: preset.threshold,
                     halo: preset.halo_f(),
                     grain: preset.grain,
-                    x: l.ox.round() as i64,
-                    y: l.oy.round() as i64,
+                    x: hx,
+                    y: hy,
                     xf,
+                    crop: src_crop,
                 });
             }
             if slide_at.is_some() {
@@ -2928,8 +3050,22 @@ impl App {
             } else {
             // Enlarged images go through the resize path too when the preset sharpens,
             // up to 4x and 40 MP; past that, per-pixel sampling (no sharpening).
-            let up_sharp = (preset.amount > 0 || preset.grain > 0 || preset.enlarges(self.cfg.interp)) && preset.smooth() && l.z <= 4.0 && l.sw * l.sh <= 40e6;
-            if self.pinch_at.is_none() && (l.z < 0.999 || (l.z > 1.001 && up_sharp)) {
+            let filtered = (preset.amount > 0 || preset.grain > 0 || preset.enlarges(self.cfg.interp)) && preset.smooth();
+            // past 4x or 40 MP, only the part on screen is filtered (screen space)
+            let crop = (l.z > 1.001 && filtered).then(|| view_crop(&l, c.w as f64, c.h as f64)).flatten();
+            let up_sharp = filtered && (crop.is_some() || (l.z <= 4.0 && l.sw * l.sh <= 40e6));
+            if let (Some(v), true) = (crop, self.pinch_at.is_none()) {
+                let fp = preset.fingerprint(self.cfg.interp) ^ (v.sx0 as u64).wrapping_mul(0x9E37_79B1) ^ (v.sy0 as u64).rotate_left(29) ^ 0xC809;
+                let key = (self.base_gen, v.w, v.h, fp);
+                if self.scaled.as_ref().map(|s| s.0) != Some(key) {
+                    let part = image::imageops::crop_imm(&*base, v.sx0 as u32, v.sy0 as u32, (v.sx1 - v.sx0) as u32, (v.sy1 - v.sy0) as u32).to_image();
+                    let img = self.scale_with_preset(&part, v.w, v.h);
+                    self.scaled = Some((key, img));
+                    self.scaled_hq = true;
+                }
+                let img = &self.scaled.as_ref().unwrap().1;
+                render::blit(c, img, v.x, v.y, bg, checker);
+            } else if self.pinch_at.is_none() && (l.z < 0.999 || (l.z > 1.001 && up_sharp)) {
                 let sw = (l.sw.round() as u32).max(1);
                 let sh = (l.sh.round() as u32).max(1);
                 let key = (self.base_gen, sw, sh, preset.fingerprint(self.cfg.interp));
@@ -3175,6 +3311,7 @@ impl App {
             anim_speed: self.anim_speed,
             anim_fps: self.anim_fps(),
             page_drag: self.page_drag(),
+            cursor: (self.cursor.0 as f32, self.cursor.1 as f32),
             archive: self.archive_open(),
             rtl: self.rtl_on(),
             flip_h: self.view.flip_h,
@@ -3478,7 +3615,68 @@ impl App {
 
     /// The active filter preset.
     fn preset(&self) -> crate::filters::Preset {
+        if let Some(p) = &self.ab_hold {
+            return p.clone();
+        }
+        self.preset_cfg()
+    }
+
+    /// The selected preset as saved, never the one a compare button shows.
+    fn preset_cfg(&self) -> crate::filters::Preset {
         crate::filters::get(&self.cfg.filter_presets, self.cfg.filter)
+    }
+
+    /// Which compare buttons may be held now: an image is open, and for the last two,
+    /// the selected preset has a previous kernel or value.
+    fn ab_state(&mut self) {
+        let img = self.cur_entry().is_some();
+        let f = self.cfg.filter;
+        let k = self.ab_kernel.as_ref().filter(|(i, _)| *i == f).map(|(_, p)| p);
+        let v = self.ab_value.as_ref().filter(|(i, _)| *i == f).map(|(_, p)| p);
+        let none = crate::filters::builtins().swap_remove(0);
+        let on = [img, img && k.is_some(), img && v.is_some()];
+        let texts = [settings::ab_text(&self.cfg, 0, Some(&none), img), settings::ab_text(&self.cfg, 1, k, img), settings::ab_text(&self.cfg, 2, v, img)];
+        if let Some(s) = &mut self.settings {
+            s.ab_on = on;
+            s.ab_tips = texts.clone().map(|t| t.0);
+            s.ab_caption = s.ab_held.map(|h| texts[h as usize].1.clone()).unwrap_or_default();
+        }
+    }
+
+    /// Record an edit of the selected preset: `from` is the preset before it.
+    fn ab_note(&mut self, from: crate::filters::Preset) {
+        let now = self.preset_cfg();
+        if now == from || now.name != from.name {
+            return;
+        }
+        let f = self.cfg.filter;
+        if now.kernel != from.kernel {
+            self.ab_kernel = Some((f, from));
+        } else {
+            self.ab_value = Some((f, from));
+        }
+        self.ab_state();
+    }
+
+    /// Press (Some) or release (None) of a compare button.
+    fn ab_press(&mut self, which: Option<u8>) {
+        let p = match which {
+            Some(0) => Some(crate::filters::builtins().swap_remove(0)),
+            Some(1) => self.ab_kernel.as_ref().map(|(_, p)| p.clone()),
+            Some(2) => self.ab_value.as_ref().map(|(_, p)| p.clone()),
+            _ => None,
+        };
+        if p.is_none() && self.ab_hold.is_none() {
+            return;
+        }
+        let held = if p.is_some() { which } else { None };
+        self.ab_hold = p;
+        if let Some(s) = &mut self.settings {
+            s.ab_held = held;
+        }
+        self.ab_state();
+        self.invalidate();
+        self.settings_redraw();
     }
 
     /// Resize with the active preset, then sharpen if it asks for it.
@@ -3893,6 +4091,17 @@ impl App {
         // ARKIMAGE_TEST_SETTINGS=<n> opens tab n (a value that is not a number: General)
         let tab = std::env::var("ARKIMAGE_TEST_SETTINGS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(settings::TABS.len() - 1);
         self.open_settings(el, tab);
+        // ARKIMAGE_TEST_AB=<n>: the Radius slider moves once (a value change), then
+        // compare button n is held
+        if let Some(n) = std::env::var("ARKIMAGE_TEST_AB").ok().and_then(|v| v.parse::<u8>().ok()) {
+            let from = self.preset_cfg();
+            if let Some(p) = settings::user_preset(&mut self.cfg) {
+                p.radius = p.radius.saturating_add(50);
+            }
+            self.ab_note(from);
+            self.ab_state();
+            self.ab_press(Some(n));
+        }
     }
 
     /// For the ARKIMAGE_TEST_ACTION hook: run a right-click menu entry by its id, as the
@@ -3951,6 +4160,24 @@ impl App {
         }
     }
 
+    /// While the image is panned by a drag, Settings fades out (250 ms); on release it
+    /// fades straight back in (125 ms).
+    fn settings_fade(&mut self, out: bool) {
+        if out == self.settings_faded {
+            return;
+        }
+        self.settings_faded = out;
+        crate::trace(&format!("settings fade {}", if out { "out" } else { "in" }));
+        #[cfg(target_os = "macos")]
+        if let Some(s) = &self.settings {
+            crate::mac::fade_window(&s.window, if out { 0.0 } else { 1.0 }, if out { 0.25 } else { 0.125 });
+        }
+        #[cfg(windows)]
+        if let Some(s) = &self.settings {
+            fade_window(&s.window, if out { 0.0 } else { 1.0 }, if out { 0.25 } else { 0.125 });
+        }
+    }
+
     fn settings_redraw(&self) {
         if let Some(s) = &self.settings {
             s.window.request_redraw();
@@ -3958,6 +4185,7 @@ impl App {
     }
 
     fn settings_event(&mut self, el: &ActiveEventLoop, ev: WindowEvent) {
+        self.ab_state();
         // a key held when the dialog opened (synthetic press) must not cancel it
         if let WindowEvent::KeyboardInput { is_synthetic: true, .. } = ev {
             return;
@@ -4028,6 +4256,10 @@ impl App {
                             return;
                         }
                         let h = row_at(d, s.cursor.0, s.cursor.1);
+                        // the option's tooltip follows the cursor
+                        if d.hover.is_some() {
+                            s.window.request_redraw();
+                        }
                         if h.is_some() && h != d.hover {
                             d.set_hover(h);
                             s.window.request_redraw();
@@ -4101,8 +4333,10 @@ impl App {
             }
             if let Some((f, i)) = pick {
                 let before = self.cfg.clone();
+                let from = self.preset_cfg();
                 f.set(&mut self.cfg, i as u8);
                 self.apply_settings(&before);
+                self.ab_note(from);
                 self.settings_redraw();
             }
             if pick.is_some() || close {
@@ -4129,6 +4363,10 @@ impl App {
                 if let Some(s) = &mut self.settings {
                     s.cursor = (position.x as f32, position.y as f32);
                     let h = s.hit(s.cursor.0, s.cursor.1);
+                    // a shown tooltip follows the cursor
+                    if matches!(h, Some(settings::Act::AbHold(_) | settings::Act::StatusTip)) {
+                        s.window.request_redraw();
+                    }
                     if h != s.hover {
                         // a field that drags shows the sideways cursor
                         let drag = |a: Option<settings::Act>| matches!(a, Some(settings::Act::NumEdit(f)) if f.drags());
@@ -4169,6 +4407,12 @@ impl App {
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } if self.slide_drag.is_some() => {
                 self.slide_drag = None;
+                if let Some(from) = self.slide_from.take() {
+                    self.ab_note(from);
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } if self.ab_hold.is_some() => {
+                self.ab_press(None);
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } if self.hsb_drag.is_some() => {
                 // a click without a drag types a value; a drag keeps what it set
@@ -4178,6 +4422,13 @@ impl App {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 let act = self.settings.as_ref().and_then(|s| s.hit(s.cursor.0, s.cursor.1));
+                // a click anywhere but the asking row's check or cross keeps the preset
+                if !matches!(act, Some(settings::Act::PresetDelete(_) | settings::Act::PresetClone(_))) {
+                    if let Some(s) = self.settings.as_mut().filter(|s| s.del_confirm.is_some()) {
+                        s.del_confirm = None;
+                        s.window.request_redraw();
+                    }
+                }
                 if let Some(settings::Act::Slide(f)) = act {
                     // press on a slider: the handle jumps under the pointer and follows it
                     let track = self.settings.as_ref().and_then(|s| s.anchor(settings::Act::Slide(f)).map(|(x, _, w)| (x, w, s.cursor.0)));
@@ -4185,6 +4436,7 @@ impl App {
                         self.rename_end(true);
                         self.num_edit_end(true);
                         self.slide_drag = Some((f, x0, w));
+                        self.slide_from = Some(self.preset_cfg());
                         self.slide_move(cx);
                     }
                     return;
@@ -4197,6 +4449,13 @@ impl App {
                         self.hsb_drag = Some((f, x, f.spec(&self.cfg).0 as f32, false, 1.0));
                         return;
                     }
+                }
+                if let Some(settings::Act::AbHold(i)) = act {
+                    // a value being typed applies first, so the compare sees it
+                    self.num_edit_end(true);
+                    self.ab_state();
+                    self.ab_press(Some(i));
+                    return;
                 }
                 if let Some(a) = act {
                     self.settings_act(el, a);
@@ -4296,6 +4555,7 @@ impl App {
     fn num_edit_end(&mut self, keep: bool) {
         let Some((f, text)) = self.settings.as_mut().and_then(|s| s.num_edit.take()) else { return };
         let before = self.cfg.clone();
+        let from = self.num_edit_from.take();
         let orig = self.num_edit_orig.take();
         match (keep, f.parse(&text), orig) {
             (true, Some(v), _) => f.set(&mut self.cfg, v),
@@ -4303,6 +4563,9 @@ impl App {
             _ => {}
         }
         self.apply_settings(&before);
+        if let Some(p) = from {
+            self.ab_note(p);
+        }
         self.settings_redraw();
     }
 
@@ -4379,11 +4642,40 @@ impl App {
     }
 
     /// Typing into a number field: show each valid value live.
+    /// Start typing into number field `f`; `fresh`: the first key replaces the value.
+    fn num_edit_begin(&mut self, f: settings::NumF, fresh: bool) {
+        if f.editable(&self.cfg) {
+            let start = f.plain(&self.cfg);
+            self.num_edit_orig = Some(f.spec(&self.cfg).0);
+            self.num_edit_from = Some(self.preset_cfg());
+            self.num_fresh = fresh;
+            if let Some(s) = &mut self.settings {
+                s.num_edit = Some((f, start));
+            }
+        }
+        self.settings_redraw();
+    }
+
+    /// Tab (Shift+Tab back): keep this field's value and type into the next number field
+    /// on the page, in reading order, wrapping at the ends.
+    fn num_edit_tab(&mut self, f: settings::NumF, back: bool) {
+        let Some(s) = &self.settings else { return };
+        let mut fields: Vec<(f32, f32, settings::NumF)> = s.num_fields().into_iter().filter(|x| x.2.editable(&self.cfg)).collect();
+        fields.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        fields.dedup_by(|a, b| a.2 == b.2);
+        let Some(i) = fields.iter().position(|x| x.2 == f) else { return };
+        let n = fields.len();
+        let next = fields[if back { (i + n - 1) % n } else { (i + 1) % n }].2;
+        self.num_edit_end(true);
+        self.num_edit_begin(next, true);
+    }
+
     fn num_edit_key(&mut self, code: KeyCode, text: &str) {
         let Some(s) = &mut self.settings else { return };
         let Some((f, buf)) = &mut s.num_edit else { return };
         let f = *f;
         match code {
+            KeyCode::Tab => return self.num_edit_tab(f, self.mods.shift_key()),
             KeyCode::Escape => return self.num_edit_end(false),
             KeyCode::Enter | KeyCode::NumpadEnter => return self.num_edit_end(true),
             KeyCode::Backspace => {
@@ -4421,6 +4713,24 @@ impl App {
         if !matches!(a, Act::NumEdit(_)) {
             self.num_edit_end(true);
         }
+        // Delete asks inline: the row's clone button becomes a red check (delete) and its
+        // trash a cross (keep); anything else keeps the preset
+        let confirm = self.settings.as_mut().and_then(|s| s.del_confirm.take());
+        let a = match (a, confirm) {
+            (Act::PresetDelete(i), Some(c)) if c == i => {
+                self.settings_redraw();
+                return;
+            }
+            (Act::PresetDelete(i), _) => {
+                if let Some(s) = &mut self.settings {
+                    s.del_confirm = Some(i);
+                }
+                self.settings_redraw();
+                return;
+            }
+            (Act::PresetClone(i), Some(c)) if c == i => Act::PresetDelete(i),
+            (a, _) => a,
+        };
         let before = self.cfg.clone();
         match a {
             Act::Tab(i) => {
@@ -4497,20 +4807,25 @@ impl App {
                 open_text_file(&Config::path());
                 return;
             }
+            Act::NumUndo(f) => {
+                let snap = self.settings.as_ref().map(|s| s.snapshot.clone());
+                if let Some(v) = snap.and_then(|s| settings::undo_value(f, &self.cfg, &s)) {
+                    self.num_edit_end(true);
+                    let from = self.preset_cfg();
+                    let before = self.cfg.clone();
+                    f.set(&mut self.cfg, v);
+                    self.apply_settings(&before);
+                    self.ab_note(from);
+                }
+                return;
+            }
             Act::NumEdit(f) => {
                 if self.settings.as_ref().and_then(|s| s.num_edit.as_ref()).is_some_and(|(g, _)| *g == f) {
                     return; // already typing here
                 }
                 self.num_edit_end(true);
-                if f.editable(&self.cfg) {
-                    let start = f.plain(&self.cfg);
-                    self.num_edit_orig = Some(f.spec(&self.cfg).0);
-                    self.num_fresh = matches!(f, settings::NumF::Hex | settings::NumF::Hue | settings::NumF::Sat | settings::NumF::Bri);
-                    if let Some(s) = &mut self.settings {
-                        s.num_edit = Some((f, start));
-                    }
-                }
-                self.settings_redraw();
+                let fresh = matches!(f, settings::NumF::Hex | settings::NumF::Hue | settings::NumF::Sat | settings::NumF::Bri);
+                self.num_edit_begin(f, fresh);
                 return;
             }
             Act::PresetRename => {
@@ -4518,7 +4833,7 @@ impl App {
                 self.settings_redraw();
                 return;
             }
-            Act::PresetList | Act::Slide(_) => return,
+            Act::PresetList | Act::Slide(_) | Act::AbHold(_) => return,
             Act::PresetSelect(i) => {
                 // a second click on the selected user preset within 500 ms renames it
                 let again = self.preset_click.is_some_and(|(j, t)| j == i && t.elapsed() < Duration::from_millis(500));
@@ -4546,6 +4861,9 @@ impl App {
                 self.preset_add(p);
             }
             Act::PresetDelete(i) => {
+                // indices shift: the previous kernel and value no longer name the same preset
+                self.ab_kernel = None;
+                self.ab_value = None;
                 if let Some(k) = i.checked_sub(crate::filters::builtin_count()) {
                     if k < self.cfg.filter_presets.len() {
                         self.rename_end(true);
@@ -4620,6 +4938,7 @@ impl App {
             Act::Ok => {
                 self.cfg.save();
                 self.settings = None;
+                self.ab_press(None);
                 return;
             }
         }
@@ -4628,6 +4947,7 @@ impl App {
 
     fn settings_cancel(&mut self) {
         let Some(s) = self.settings.take() else { return };
+        self.ab_hold = None;
         let before = self.cfg.clone();
         self.cfg = s.snapshot;
         self.apply_settings(&before);
@@ -5553,6 +5873,10 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
                 self.cursor_in = true;
+                // a shown tooltip follows the cursor
+                if !self.tip_fx.is_empty() {
+                    self.request_redraw();
+                }
                 self.on_cursor_moved();
                 if self.slider_drag {
                     self.slider_seek();
@@ -5577,6 +5901,10 @@ impl App {
                 if let Some((sc, sp, moved)) = self.drag {
                     let dx = position.x - sc.0;
                     let dy = position.y - sc.1;
+                    if !moved && dx.abs() + dy.abs() > 4.0 {
+                        // panning: Settings fades out so the image shows
+                        self.settings_fade(true);
+                    }
                     let moved = moved || dx.abs() + dy.abs() > 4.0;
                     self.drag = Some((sc, sp, moved));
                     self.view.pan_x = sp.0 - dx;
@@ -5724,6 +6052,7 @@ impl App {
                         return;
                     }
                     if let Some(((sx, sy), _, moved)) = self.drag.take() {
+                        self.settings_fade(false);
                         let rect = self.drag_rect && moved;
                         self.drag_rect = false;
                         self.zoom_rect = None;
@@ -5808,14 +6137,20 @@ impl App {
                 }
             }
             WindowEvent::PinchGesture { delta, phase, .. } => {
-                self.pinch_at = (!matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled)).then(Instant::now);
-                self.request_redraw();
-                if let Some(l) = self.layout {
-                    let a = Some(self.cursor);
-                    self.zoom_to(l.z * (1.0 + delta), a);
-                }
+                crate::trace(&format!("pinch {delta:.3}"));
+                self.pinch(delta, phase);
             }
             _ => {}
+        }
+    }
+
+    /// A pinch: zoom about the cursor, smooth sampling while it lasts.
+    fn pinch(&mut self, delta: f64, phase: TouchPhase) {
+        self.pinch_at = (!matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled)).then(Instant::now);
+        self.request_redraw();
+        if let Some(l) = self.layout {
+            let a = Some(self.cursor);
+            self.zoom_to(l.z * (1.0 + delta), a);
         }
     }
 

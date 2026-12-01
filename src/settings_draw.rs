@@ -49,6 +49,18 @@ pub(super) struct DrawState<'a> {
     pub fx: &'a [(Act, f32)],
     pub capturing: Option<usize>,
     pub renaming: bool,
+    pub ab_on: [bool; 3],
+    pub ab_held: Option<u8>,
+    pub ab_tips: &'a [String; 3],
+    pub ab_caption: &'a str,
+    /// The cursor, physical px: tooltips sit beside it.
+    pub cursor: (f32, f32),
+    /// The user preset asking to confirm its delete.
+    pub del_confirm: Option<usize>,
+    /// The settings when the dialog opened: a changed value box offers undo to them.
+    pub snapshot: &'a Config,
+    /// Set while drawing: the compare tooltip to draw last (button, fade).
+    pub ab_tip: std::cell::Cell<Option<(usize, f32)>>,
     pub rename_fresh: bool,
     pub preset_first: usize,
     pub preset_fit: usize,
@@ -154,18 +166,18 @@ fn wrap(t: &mut Text, s: &str, px: f32, room: f32) -> Vec<String> {
 /// The whole status text over its cut version, while hovered: the bottom bar's tooltip
 /// style (12 px text, 8 px padding, radius 8, #101010 at 92%), wrapped to the status
 /// width, its bottom edge 8 px above the status text.
-fn status_tip(c: &mut Canvas, t: &mut Text, sf: f32, cut: &Cut, a: f32) {
+fn status_tip(c: &mut Canvas, t: &mut Text, sf: f32, cut: &Cut, a: f32, cursor: (f32, f32)) {
     if a <= 0.0 {
         return;
     }
     let d = |v: f32| v * sf;
     let small = (d(SMALL.0), d(SMALL.1));
-    let (x0, y0, x1, _) = cut.rect;
+    let (x0, _, x1, _) = cut.rect;
     let pad = d(8.0);
     let lines = wrap(t, &cut.full, small.0, x1 - x0 - 2.0 * pad);
     let w = lines.iter().map(|l| u::width(t, Face::Regular, l, small.0)).fold(0.0, f32::max) + 2.0 * pad;
     let h = lines.len() as f32 * small.1 + 2.0 * pad;
-    let (x, y) = (x0.round(), (y0 - d(8.0) - h).round());
+    let (x, y) = u::tip_spot(cursor.0, cursor.1, w.round(), h.round(), c.w as f32, c.h as f32, sf);
     c.fill_rrect(x, y, w.round(), h.round(), d(8.0), 0x101010, 0.92 * a);
     let col = lerp(0x101010, 0xF0F0F0, a);
     for (i, l) in lines.iter().enumerate() {
@@ -231,7 +243,7 @@ const DROP_PAD: f32 = 4.0;
 const DROP_TIP_W: f32 = 240.0;
 
 /// Draws the open dropdown; true while a tooltip still fades.
-pub(super) fn dropdown(c: &mut Canvas, t: &mut Text, cfg: &Config, dr: &mut super::Drop, sf: f32) -> bool {
+pub(super) fn dropdown(c: &mut Canvas, t: &mut Text, cfg: &Config, dr: &mut super::Drop, sf: f32, cursor: (f32, f32)) -> bool {
     let d = |v: f32| v * sf;
     let opts = dr.f.options(cfg);
     let cur = dr.f.get(cfg) as usize;
@@ -290,12 +302,12 @@ pub(super) fn dropdown(c: &mut Canvas, t: &mut Text, cfg: &Config, dr: &mut supe
     }
     // tooltips fade over DROP_FADE: the one leaving out, the one arriving in
     let k = (dr.hover_at.elapsed().as_secs_f32() / DROP_FADE).min(1.0);
-    let row_y = |i: usize| dr.rows.iter().find(|r| r.0 == i).map(|r| r.2);
-    if let Some((i, ry)) = dr.old.and_then(|i| row_y(i).map(|ry| (i, ry))) {
-        drop_tip(c, t, dr.f, &opts[i], i, ry, (x, w), 1.0 - k, sf);
+    let shown = |i: usize| dr.rows.iter().any(|r| r.0 == i);
+    if let Some(i) = dr.old.filter(|&i| shown(i)) {
+        drop_tip(c, t, dr.f, &opts[i], i, cursor, 1.0 - k, sf);
     }
-    if let Some((i, ry)) = tip_row {
-        drop_tip(c, t, dr.f, &opts[i], i, ry, (x, w), k, sf);
+    if let Some((i, _)) = tip_row {
+        drop_tip(c, t, dr.f, &opts[i], i, cursor, k, sf);
     }
     k < 1.0
 }
@@ -305,22 +317,19 @@ const DROP_FADE: f32 = 0.125;
 
 /// One option's description beside the list (`list` = its x and width), at `a` opacity:
 /// drawn whole, then mixed with the pixels it covered, so the text fades with the box.
-fn drop_tip(c: &mut Canvas, t: &mut Text, f: ChoiceF, name: &str, i: usize, ry: f32, list: (f32, f32), a: f32, sf: f32) {
+fn drop_tip(c: &mut Canvas, t: &mut Text, f: ChoiceF, name: &str, i: usize, cursor: (f32, f32), a: f32, sf: f32) {
     let Some(info) = f.info(i) else { return };
     if a <= 0.0 {
         return;
     }
     let d = |v: f32| v * sf;
-    let (x, w) = list;
-    let (edge, ch) = (d(16.0), c.h as f32);
     let small = (d(SMALL.0), d(SMALL.1));
     let tw = d(DROP_TIP_W);
     let tpad = d(8.0);
     let mut lines = vec![name.to_string()];
     lines.extend(wrap(t, info, small.0, tw - 2.0 * tpad));
     let th = (lines.len() as f32 * small.1 + 2.0 * tpad).round();
-    let tx = (if x - d(8.0) - tw >= edge { x - d(8.0) - tw } else { x + w + d(8.0) }).round();
-    let ty = ry.min(ch - edge - th).max(edge).round();
+    let (tx, ty) = u::tip_spot(cursor.0, cursor.1, tw, th, c.w as f32, c.h as f32, sf);
     let (x0, y0) = (tx.max(0.0) as usize, ty.max(0.0) as usize);
     let (x1, y1) = (((tx + tw).ceil() as usize).min(c.w), ((ty + th).ceil() as usize).min(c.h));
     let under: Vec<u32> = (y0..y1).flat_map(|yy| c.buf[yy * c.w + x0..yy * c.w + x1].to_vec()).collect();
@@ -414,6 +423,10 @@ fn button_icon(label: &str) -> Option<Icon> {
         "Cancel" => Icon::Close,
         "OK" => Icon::Check,
         "New Preset" => Icon::Plus,
+        // the compare buttons, as ArkVid's
+        "Unfiltered" => Icon::EyeOff,
+        "Last kernel" => Icon::History,
+        "Last value" => Icon::Adjust,
         "Browse…" => Icon::FolderOpen,
         "Clear" => Icon::Eraser,
         "Open" => Icon::FileText,
@@ -457,10 +470,15 @@ fn button(c: &mut Canvas, t: &mut Text, x: f32, mid: f32, w: f32, sf: f32, label
 
 /// The preset list's width, and the gap between it and the field cards.
 const LIST_W: f32 = 216.0;
+/// The line over the hold-to-compare buttons.
+/// 3 x 128 + 2 x 12 = 408, the fields' width: "Last kernel" with its icon needs 24 px
+/// more than the 112 px it had (the dialog is 48 px wider for it).
+const AB_W: f32 = 128.0;
+const AB_CAPTION: &str = "Hold to see the image with:";
 const LIST_GAP: f32 = 12.0;
 /// A field card's label column; the slider fills the room between it and the value box.
 const FIELD_LABEL_W: f32 = 120.0;
-const FIELD_VALUE_W: f32 = 80.0;
+const FIELD_VALUE_W: f32 = 96.0;
 /// Slider: a 4 px track, a 16 px handle that stays inside the track at both ends.
 const SLIDER_TRACK: f32 = 4.0;
 const SLIDER_KNOB: f32 = 16.0;
@@ -503,7 +521,7 @@ fn preset_editor(c: &mut Canvas, t: &mut Text, cfg: &Config, st: &DrawState, sf:
     let rows: [(&str, Option<NumF>); 6] = [
         ("Kernel", None),
         ("Halo prevention", Some(NumF::Halo)),
-        ("Amount", Some(NumF::Amount)),
+        ("Sharpening", Some(NumF::Amount)),
         ("Radius", Some(NumF::Radius)),
         ("Threshold", Some(NumF::Threshold)),
         ("Grain smoothing", Some(NumF::Grain)),
@@ -538,28 +556,74 @@ fn preset_editor(c: &mut Canvas, t: &mut Text, cfg: &Config, st: &DrawState, sf:
                 let typing = st.num_edit.filter(|(g, _)| *g == f).map(|(_, s)| s);
                 let edge = lerp(LINE, ACCENT, if typing.is_some() { 1.0 } else if on { st.amt(Act::NumEdit(f)) } else { 0.0 });
                 boxed(c, vx, cy, d(FIELD_VALUE_W), d(CTRL_H), d(4.0), if on { INPUT } else { PANEL }, edge, sf);
+                // a changed value shows an undo button inside the box's right end on hover,
+                // as ArkVid's subtitle fields: 24 px wide, 4 px in, over the unit
+                let undo = Act::NumUndo(f);
+                let hov = st.amt(Act::NumEdit(f)).max(st.amt(undo));
+                let can_undo = on && typing.is_none() && undo_value(f, cfg, st.snapshot).is_some() && hov > 0.0;
                 if let Some(s) = typing {
                     let tw = text(c, t, Face::Mono, vx + d(12.0), mid, s, body, SLATE100);
                     caret(c, vx + d(13.0) + tw, mid, sf);
                 } else {
-                    text(c, t, Face::Mono, vx + d(12.0), mid, &f.show(cfg), body, if on { SLATE200 } else { SLATE500 });
+                    let shown = f.show(cfg);
+                    // the unit gives way to the undo button
+                    let shown = if can_undo { shown.split(' ').next().unwrap_or("").to_string() } else { shown };
+                    text(c, t, Face::Mono, vx + d(12.0), mid, &shown, body, if on { SLATE200 } else { SLATE500 });
                 }
                 if on {
                     hit(vx, cy, eright, cy + d(CTRL_H), Act::NumEdit(f));
+                }
+                if can_undo {
+                    let (ux, uy, uw, uh) = (eright - d(28.0), cy + d(4.0), d(24.0), d(CTRL_H - 8.0));
+                    let ua = st.amt(undo);
+                    if ua > 0.0 {
+                        c.fill_rrect(ux, uy, uw, uh, d(4.0), PANEL2, ua);
+                    }
+                    crate::icons::draw(c, Icon::Undo, ux + uw / 2.0, uy + uh / 2.0, d(16.0), lerp(SLATE300, SLATE100, ua));
+                    // after the box's own target, so it wins the click
+                    hit(ux, uy, ux + uw, uy + uh, undo);
                 }
             }
         }
         fy += d(CARD_H + CARD_GAP);
     }
-    // help under the fields, wrapped to their width
+    // hold-to-compare: a caption (what is shown, while held), then three buttons across
+    // the fields' width, 12 px apart, then the help
     let mut ny = fy - d(CARD_GAP) + d(12.0);
-    for n in PRESET_NOTES {
-        for line in wrap(t, n, small.0, ew - d(8.0)) {
-            text(c, t, Face::Regular, ex + d(4.0), ny + small.1 / 2.0, &line, small, SLATE500);
-            ny += small.1;
+    let held_caption = st.ab_held.is_some() && !st.ab_caption.is_empty();
+    let cap = if held_caption { st.ab_caption } else { AB_CAPTION };
+    // one line at the fields' width; a longer one ends in "…"
+    let room = ew - d(8.0);
+    let mut cap = cap.to_string();
+    if u::width(t, Face::Regular, &cap, small.0) > room {
+        while cap.chars().count() > 2 && u::width(t, Face::Regular, &format!("{cap}…"), small.0) > room {
+            cap.pop();
         }
-        ny += d(8.0);
+        cap.push('…');
     }
+    text(c, t, Face::Regular, ex + d(4.0), ny + small.1 / 2.0, &cap, small, if held_caption { SLATE200 } else { SLATE500 });
+    ny += small.1 + d(8.0);
+    let bw = d(AB_W);
+    let mut tip = None;
+    for (i, label) in AB_LABELS.iter().enumerate() {
+        let bx = ex + (bw + d(12.0)) * i as f32;
+        let mid = ny + d(CTRL_H) / 2.0;
+        let on = st.ab_on[i];
+        let held = st.ab_held == Some(i as u8);
+        let a = Act::AbHold(i as u8);
+        button(c, t, bx, mid, bw, sf, label, held, on, if on { st.amt(a) } else { 0.0 });
+        // an off button still takes the hover, so its tooltip says why it is off
+        hit(bx, ny, bx + bw, ny + d(CTRL_H), a);
+        if !held && st.amt(a) > 0.0 {
+            tip = Some((i, st.amt(a)));
+        }
+    }
+    ny += d(CTRL_H) + d(12.0);
+    for n in PRESET_NOTES {
+        text(c, t, Face::Regular, ex + d(4.0), ny + small.1 / 2.0, n, small, SLATE500);
+        ny += small.1;
+    }
+    ny += d(8.0);
     let fields_h = ny - d(8.0) - y;
 
     // ---- New Preset, then the list 12 px under it ----
@@ -601,19 +665,26 @@ fn preset_editor(c: &mut Canvas, t: &mut Text, cfg: &Config, st: &DrawState, sf:
                 hit(rx0, ry, rx1, ry + row, act);
                 // icons at the right: clone (and delete for your own) on hover or selection;
                 // a built-in at rest shows its lock
-                let show = i == sel || hov > 0.0;
+                let asking = st.del_confirm == Some(i);
+                let show = i == sel || hov > 0.0 || asking;
                 let mut ix = rx1 - d(8.0) - icon / 2.0;
                 let mut room = rx1 - rx0 - d(16.0);
                 if show {
                     if !builtin {
                         let col = lerp(SLATE400, SLATE100, st.amt(del));
-                        crate::icons::draw(c, Icon::Trash, ix, mid, icon, col);
+                        // asking: the trash is a cross that keeps the preset
+                        crate::icons::draw(c, if asking { Icon::Close } else { Icon::Trash }, ix, mid, icon, col);
                         hit(ix - icon / 2.0 - d(4.0), ry, ix + icon / 2.0 + d(4.0), ry + row, del);
                         ix -= icon + d(8.0);
                         room -= icon + d(8.0);
                     }
                     let col = lerp(SLATE400, SLATE100, st.amt(clone));
-                    crate::icons::draw(c, Icon::Copy, ix, mid, icon, col);
+                    // asking: the clone button is a red check that deletes
+                    if asking {
+                        crate::icons::draw(c, Icon::Check, ix, mid, icon, u::ROSE400);
+                    } else {
+                        crate::icons::draw(c, Icon::Copy, ix, mid, icon, col);
+                    }
                     hit(ix - icon / 2.0 - d(4.0), ry, ix + icon / 2.0 + d(4.0), ry + row, clone);
                     room -= icon + d(8.0);
                 } else if builtin {
@@ -655,6 +726,8 @@ fn preset_editor(c: &mut Canvas, t: &mut Text, cfg: &Config, st: &DrawState, sf:
         c.rect_alpha((x0 + lw - pad - d(2.0)).round() as i32, by.round() as i32, d(2.0).round().max(1.0) as i32, bh.round() as i32, u::SLATE600, 255);
     }
     let list_h = y + lh - top;
+    // the tooltip is drawn last of all (see draw): before the list, the list hid it
+    st.ab_tip.set(tip);
     top + fields_h.max(list_h) + d(CARD_GAP)
 }
 
@@ -855,7 +928,7 @@ pub(super) fn draw(c: &mut Canvas, t: Option<&mut Text>, cfg: &Config, st: &Draw
                 if let Some(cut) = &cut {
                     let (a0, b0, a1, b1) = cut.rect;
                     hit(a0, b0, a1, b1, Act::StatusTip);
-                    status_tip(c, t, sf, cut, st.amt(Act::StatusTip));
+                    status_tip(c, t, sf, cut, st.amt(Act::StatusTip), st.cursor);
                 }
                 y += d(CARD_H + CARD_GAP);
             }
@@ -942,16 +1015,77 @@ pub(super) fn draw(c: &mut Canvas, t: Option<&mut Text>, cfg: &Config, st: &Draw
         let sel = i == st.tab;
         let hv = st.amt(Act::Tab(i));
         if sel {
-            c.fill_rrect(x, y, w, h, d(4.0), PANEL2, 1.0);
+            // ArkVid's selected row: an accent tail and a 4 px accent strip at the right
+            selected_strip(c, x, y, w, h, d(4.0), sf);
         } else if hv > 0.0 {
             c.fill_rrect(x, y, w, h, d(4.0), PANEL2, 0.6 * hv);
-        }
-        if sel {
-            // WinUI selection pill: 3 x 16, blue
-            c.fill_rrect(x, y + h / 2.0 - d(8.0), d(3.0), d(16.0), d(1.5), u::ACCENT_LIGHT, 1.0);
         }
         text(c, t, if sel { Face::Medium } else { Face::Regular }, x + d(16.0), y + h / 2.0, name, body, if sel { SLATE100 } else { SLATE300 });
         hits.push(Hit { x0: x, y0: y, x1: x + w, y1: y + h, act: Act::Tab(i) });
     }
+    // tooltips over everything: header, footer and the preset list
+    if let Some((i, a)) = st.ab_tip.get() {
+        ab_tip(c, t, st, sf, i, a);
+    }
     scroll_max
 }
+
+/// ArkVid's selected list row (panel::selected_strip): the accent, screen-blended, from
+/// 0 at 30% of the row's width to 45% at its right end, then a 4 px strip of solid accent
+/// at the right edge, both inside the row's rounded shape.
+fn selected_strip(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, sf: f32) {
+    let strip = (4.0 * sf).round().max(1.0);
+    let (g0, g1) = (x + w * 0.3, x + w - strip);
+    let acc = [(u::ACCENT >> 16 & 0xFF) as f32, (u::ACCENT >> 8 & 0xFF) as f32, (u::ACCENT & 0xFF) as f32];
+    let (x0, y0) = (x.floor().max(0.0) as usize, y.floor().max(0.0) as usize);
+    let (x1, y1) = (((x + w).ceil() as usize).min(c.w), ((y + h).ceil() as usize).min(c.h));
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let cover = (0.5 - crate::render::sd_rrect(fx, fy, x, y, w, h, r)).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                continue;
+            }
+            let a = if fx >= g1 { 1.0 } else { 0.45 * ((fx - g0) / (g1 - g0)).clamp(0.0, 1.0) } * cover;
+            if a <= 0.0 {
+                continue;
+            }
+            let p = &mut c.buf[py * c.w + px];
+            let ch = |sh: u32, k: usize| {
+                let d = (*p >> sh & 0xFF) as f32;
+                let s = acc[k] * a;
+                (255.0 - (255.0 - d) * (255.0 - s) / 255.0).round() as u32
+            };
+            *p = (*p & 0xFF00_0000) | ch(16, 0) << 16 | ch(8, 1) << 8 | ch(0, 2);
+        }
+    }
+}
+
+/// A compare button's tooltip, beside the cursor. Opaque with a LINE edge, as the
+/// dropdown's (at 92% the caption under it showed through); the fade mixes the whole box
+/// with what it covers.
+fn ab_tip(c: &mut Canvas, t: &mut Text, st: &DrawState, sf: f32, i: usize, a: f32) {
+    let d = |v: f32| v * sf;
+    let small = (d(SMALL.0), d(SMALL.1));
+    let pad = d(8.0);
+    let s = &st.ab_tips[i];
+    let w = (u::width(t, Face::Regular, s, small.0) + 2.0 * pad).round();
+    let h = (small.1 + 2.0 * pad).round();
+    let (x, y) = u::tip_spot(st.cursor.0, st.cursor.1, w, h, c.w as f32, c.h as f32, sf);
+    let (x0, y0) = (x.max(0.0) as usize, y.max(0.0) as usize);
+    let (x1, y1) = (((x + w).ceil() as usize).min(c.w), ((y + h).ceil() as usize).min(c.h));
+    let under: Vec<u32> = (y0..y1).flat_map(|yy| c.buf[yy * c.w + x0..yy * c.w + x1].to_vec()).collect();
+    boxed(c, x, y, w, h, d(8.0), 0x101010, LINE, sf);
+    text(c, t, Face::Regular, x + pad, y + pad + small.1 / 2.0, s, small, SLATE200);
+    if a < 1.0 {
+        let m = (a * 255.0) as u32;
+        let rw = x1 - x0;
+        for yy in y0..y1 {
+            for xx in x0..x1 {
+                let p = &mut c.buf[yy * c.w + xx];
+                *p = crate::render::mix(under[(yy - y0) * rw + xx - x0], *p, m);
+            }
+        }
+    }
+}
+
