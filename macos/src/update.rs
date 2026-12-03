@@ -373,7 +373,13 @@ mod mac {
         if crate::delta::sha256(&old) != from_sha {
             return Err("this program is not the released file the patch starts from".into());
         }
-        let patch = fetch(a, &link(name).ok_or("the patch is not on the release")?).map_err(|e| format!("patch: {e}"))?;
+        // 1.4.2 and later patches live on the repo's `patches` branch: the entry gives
+        // their address; older entries name a release file
+        let at = match e["url"].as_str() {
+            Some(u) => u.to_string(),
+            None => link(name).ok_or("the patch is not on the release")?,
+        };
+        let patch = fetch(a, &at).map_err(|e| format!("patch: {e}"))?;
         let payload = crate::delta::apply(&old, &patch, len)?;
         if crate::delta::sha256(&payload) != to_sha {
             return Err("the patched app does not match the release".into());

@@ -1416,7 +1416,14 @@ impl App {
         if self.stripped {
             return i64::MAX;
         }
-        self.pos_map.get(e).map(|&p| (pl.flip(p) as i64 - pl.index as i64).abs()).unwrap_or(i64::MAX)
+        let d = self.pos_map.get(e).map(|&p| (pl.flip(p) as i64 - pl.index as i64).abs()).unwrap_or(i64::MAX);
+        // GPU mode: past the look-ahead (7 images) nothing is kept. Why: the focused window
+        // counted every cached image of its folder as near, so visiting 70 windows filled
+        // the cache with 426 image textures (3,083 MB of graphics memory).
+        if self.gpu.is_some() && d > 7 {
+            return i64::MAX;
+        }
+        d
     }
 
     fn set_current(&mut self, e: Entry, d: Arc<Decoded>) {
@@ -1743,8 +1750,17 @@ impl App {
             if d.frames.iter().any(|f| f.gpu.is_some()) {
                 let frames = d.frames.iter().map(|f| decode::Frame { img: f.img.clone(), delay_ms: f.delay_ms, gpu: None }).collect();
                 // the thumbnails are stored turned: nothing left to turn
-                let thin = Decoded { frames, format: d.format.clone(), file_size: d.file_size, modified: d.modified, exif: d.exif.clone(), orig_w: d.orig_w, orig_h: d.orig_h, orient: 1, lottie: d.lottie.clone() };
-                self.current = Some((e, Arc::new(thin)));
+                let thin = Arc::new(Decoded { frames, format: d.format.clone(), file_size: d.file_size, modified: d.modified, exif: d.exif.clone(), orig_w: d.orig_w, orig_h: d.orig_h, orient: 1, lottie: d.lottie.clone() });
+                // the shared cache lets go of the texture too: it held every stripped
+                // window's full image, so stripping freed no graphics memory (30 windows,
+                // 4800x3584: 105 MB each before, 140 MB with a 1 GB budget). A window
+                // that shows it still holds its own reference.
+                let mut c = self.cache.borrow_mut();
+                if c.get(&e).is_some_and(|x| Arc::ptr_eq(x, &d)) {
+                    c.insert(e.clone(), thin.clone());
+                }
+                drop(c);
+                self.current = Some((e, thin));
             }
         }
         self.base = None;
@@ -2441,12 +2457,39 @@ impl App {
         // images that lived on the GPU are dropped from the cache, and the one shown is
         // decoded again (its thumbnail stays on screen meanwhile)
         crate::gpu::DECODE_TO_GPU.store(false, Ordering::Relaxed);
+        // turned off on purpose, the card still works: the image shown comes back from
+        // its texture instead of a decode from disk
+        let back = self.read_back_current();
         self.cache.borrow_mut().retain(|_, d| d.frames.iter().all(|f| f.gpu.is_none()));
         self.base_tex = None;
-        if let Some(e) = self.cur_entry() {
+        if let Some((e, d)) = back {
+            self.cache.borrow_mut().insert(e.clone(), d.clone());
+            self.set_current(e, d);
+        } else if let Some(e) = self.cur_entry() {
             self.request(e);
         }
     }
+
+    /// The shown image read back from its GPU textures, as a RAM decode: None when the
+    /// card is gone, the texture was shrunk to fit, or it is a Lottie.
+    fn read_back_current(&self) -> Option<(Entry, Arc<Decoded>)> {
+        if std::env::var_os("ARKIMAGE_NO_READBACK").is_some() {
+            return None;
+        }
+        let (e, d) = self.current.clone()?;
+        if d.lottie.is_some() || d.frames.iter().any(|f| f.gpu.as_ref().is_none_or(|t| t.shrink > 1.0)) {
+            return None;
+        }
+        let t0 = Instant::now();
+        let mut frames = Vec::with_capacity(d.frames.len());
+        for f in &d.frames {
+            let img = crate::gpu::read_tex(f.gpu.as_ref()?)?;
+            frames.push(decode::Frame { img: Arc::new(img), delay_ms: f.delay_ms, gpu: None });
+        }
+        crate::trace(&format!("gpu off: {} read back from the card in {} ms", e.name(), t0.elapsed().as_millis()));
+        Some((e, Arc::new(Decoded { frames, format: d.format.clone(), file_size: d.file_size, modified: d.modified, exif: d.exif.clone(), orig_w: d.orig_w, orig_h: d.orig_h, orient: d.orient, lottie: None })))
+    }
+
 
     /// Test hook ARKIMAGE_GPU_SELFTEST: the GPU's full-quality shrink against the
     /// processor's, per kernel and preset, on the current image; prints and exits.
@@ -2734,7 +2777,10 @@ impl App {
         crate::trace("scan end");
         let used = self.base_tex.as_ref().map(|t| t.bytes).unwrap_or(0);
         let focused = self.window.as_ref().is_some_and(|w| w.has_focus());
-        let budget = crate::config::cache_mb() << 20;
+        // full-size image textures of all windows together: at most 1 GB. A window past it
+        // keeps its screen-sized sharp copy, so it still shows sharp when raised. Why: with
+        // the cache size (4 GB on 64 GB) 70 windows used nearly 10 GB of graphics memory.
+        let budget = crate::config::cache_mb().min(1024) << 20;
         if let Some(g) = &mut self.gpu {
             g.note_use(used, focused, budget);
         }
@@ -6220,6 +6266,16 @@ impl App {
                 pinch_hook_at = Some(now + Duration::from_millis(8));
             } else if now < start {
                 pinch_hook_at = Some(start);
+            }
+        }
+        // test hook: ARKIMAGE_TEST_GPU_OFF_MS=<n> turns the GPU off n ms after start
+        if let Some(ms) = std::env::var("ARKIMAGE_TEST_GPU_OFF_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            static DONE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+            let first = crate::T0.get().is_some_and(|t| t.elapsed().as_millis() as u64 >= ms) && DONE.lock().is_ok_and(|mut d| !d.contains(&(self.id as usize)) && { d.push(self.id as usize); true });
+            if first {
+                crate::trace(&format!("test: gpu off in window {}", self.id));
+                self.cfg.gpu = false;
+                self.request_redraw();
             }
         }
         // test hook: ARKIMAGE_TEST_NEXT_MS=<n> steps to the next image n ms after start
