@@ -1509,6 +1509,14 @@ impl GpuWin {
         }
     }
 
+    /// Drop the surface on every system: the caller hides the window until a new frame.
+    pub fn park_now(&mut self) {
+        if self.surface.take().is_some() {
+            self.configured = false;
+            crate::trace("gpu: surface dropped (window covered and cloaked)");
+        }
+    }
+
     /// The surface back, configured, before a frame.
     fn unpark(&mut self) -> bool {
         if self.surface.is_some() {

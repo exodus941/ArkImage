@@ -256,7 +256,9 @@ fn patched(a: &ureq::Agent, rel: &serde_json::Value, current: &str, len: usize, 
         return Err("this exe is not the released file the patch starts from".into());
     }
     let mut patch = Vec::new();
-    let url = link(name).ok_or("the patch is not on the release")?;
+    // from 1.4.2 the table gives each patch's address (a folder on the repo's `patches`
+    // branch), so the release holds only the installers and the table
+    let url = entry["url"].as_str().filter(|u| u.starts_with("http")).map(String::from).or_else(|| link(name)).ok_or("the patch is not on the release")?;
     a.get(&url).call().map_err(|e| format!("patch: {e}"))?.into_reader().take(64 << 20).read_to_end(&mut patch).map_err(|e| format!("patch: {e}"))?;
     let b = crate::delta::apply(&old, &patch, len)?;
     if crate::delta::sha256(&b) != want {

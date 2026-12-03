@@ -665,6 +665,9 @@ pub struct App {
     gpu_cfg: bool,
     /// macOS reports the window covered (or minimized): nothing of it is on screen.
     occluded: bool,
+    /// Windows: covered, with its swap chain dropped and the window cloaked; it shows
+    /// again after its first new frame, so no unpainted (white) frame shows.
+    park_cloaked: bool,
     /// GPU path: this window gave its full texture back (covered, or past the budget) and
     /// shows its screen-sized copy, or the thumbnail; it decodes again when used.
     stripped: bool,
@@ -1005,6 +1008,7 @@ impl App {
             anim_band: None,
             gpu_cfg: true,
             occluded: false,
+            park_cloaked: false,
             stripped: false,
             occ_checked: Instant::now(),
             gpu_img: None,
@@ -1469,7 +1473,14 @@ impl App {
         if self.stripped {
             return i64::MAX;
         }
-        self.pos_map.get(e).map(|&p| (pl.flip(p) as i64 - pl.index as i64).abs()).unwrap_or(i64::MAX)
+        let d = self.pos_map.get(e).map(|&p| (pl.flip(p) as i64 - pl.index as i64).abs()).unwrap_or(i64::MAX);
+        // GPU mode: past the look-ahead (7 images) nothing is kept. Why: the focused window
+        // counted every cached image of its folder as near, so visiting 70 windows filled
+        // the cache with 426 image textures (3,083 MB of graphics memory).
+        if self.gpu.is_some() && d > 7 {
+            return i64::MAX;
+        }
+        d
     }
 
     fn set_current(&mut self, e: Entry, d: Arc<Decoded>) {
@@ -1796,8 +1807,17 @@ impl App {
             if d.frames.iter().any(|f| f.gpu.is_some()) {
                 let frames = d.frames.iter().map(|f| decode::Frame { img: f.img.clone(), delay_ms: f.delay_ms, gpu: None }).collect();
                 // the thumbnails are stored turned: nothing left to turn
-                let thin = Decoded { frames, format: d.format.clone(), file_size: d.file_size, modified: d.modified, exif: d.exif.clone(), orig_w: d.orig_w, orig_h: d.orig_h, orient: 1, lottie: d.lottie.clone() };
-                self.current = Some((e, Arc::new(thin)));
+                let thin = Arc::new(Decoded { frames, format: d.format.clone(), file_size: d.file_size, modified: d.modified, exif: d.exif.clone(), orig_w: d.orig_w, orig_h: d.orig_h, orient: 1, lottie: d.lottie.clone() });
+                // the shared cache lets go of the texture too: it held every stripped
+                // window's full image, so stripping freed no graphics memory (30 windows,
+                // 4800x3584: 105 MB each before, 140 MB with a 1 GB budget). A window
+                // that shows it still holds its own reference.
+                let mut c = self.cache.borrow_mut();
+                if c.get(&e).is_some_and(|x| Arc::ptr_eq(x, &d)) {
+                    c.insert(e.clone(), thin.clone());
+                }
+                drop(c);
+                self.current = Some((e, thin));
             }
         }
         self.base = None;
@@ -1836,9 +1856,20 @@ impl App {
         crate::trace(&format!("window {} covered: {o}", self.id));
         self.occluded = o;
         if o {
-            // Windows: a covered window keeps its swap chain and textures, so it shows
-            // its last frame at once and the sharp copy without a new upload when raised.
-            // The GPU budget (note_use, cache_mb) still strips the least recent windows.
+            // Windows: a covered window drops its swap chain (two window-sized buffers,
+            // 39 MB at 1440x3404) and is cloaked. Raised, it stays cloaked until its first
+            // new frame presents, so its unpainted (white) surface never shows.
+            #[cfg(windows)]
+            if self.gpu.is_some() {
+                self.strip();
+                if let Some(g) = &mut self.gpu {
+                    g.park_now();
+                }
+                if let Some(w) = &self.window {
+                    cloak(w, true);
+                }
+                self.park_cloaked = true;
+            }
             #[cfg(not(windows))]
             {
                 self.strip();
@@ -2787,7 +2818,10 @@ impl App {
         crate::trace("scan end");
         let used = self.base_tex.as_ref().map(|t| t.bytes).unwrap_or(0);
         let focused = self.window.as_ref().is_some_and(|w| w.has_focus());
-        let budget = crate::config::cache_mb() << 20;
+        // full-size image textures of all windows together: at most 1 GB. A window past it
+        // keeps its screen-sized sharp copy, so it still shows sharp when raised. Why: with
+        // the cache size (4 GB on 64 GB) 70 windows used nearly 10 GB of graphics memory.
+        let budget = crate::config::cache_mb().min(1024) << 20;
         if let Some(g) = &mut self.gpu {
             g.note_use(used, focused, budget);
         }
@@ -2813,6 +2847,14 @@ impl App {
             Some(Ok(())) => {
                 self.unpainted = None;
                 crate::trace("present");
+                #[cfg(windows)]
+                if self.park_cloaked {
+                    self.park_cloaked = false;
+                    if let Some(w) = &self.window {
+                        cloak(w, false);
+                    }
+                    crate::trace(&format!("window {} shown after its first frame", self.id));
+                }
                 self.reveal_if_ready(false);
             }
             Some(Err(crate::gpu::Fail::Skip)) | None => {}
