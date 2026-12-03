@@ -2525,11 +2525,37 @@ impl App {
         // images that lived on the GPU are dropped from the cache, and the one shown is
         // decoded again (its thumbnail stays on screen meanwhile)
         crate::gpu::DECODE_TO_GPU.store(false, Ordering::Relaxed);
+        // turned off on purpose, the card still works: the image shown comes back from
+        // its texture instead of a decode from disk
+        let back = self.read_back_current();
         self.cache.borrow_mut().retain(|_, d| d.frames.iter().all(|f| f.gpu.is_none()));
         self.base_tex = None;
-        if let Some(e) = self.cur_entry() {
+        if let Some((e, d)) = back {
+            self.cache.borrow_mut().insert(e.clone(), d.clone());
+            self.set_current(e, d);
+        } else if let Some(e) = self.cur_entry() {
             self.request(e);
         }
+    }
+
+    /// The shown image read back from its GPU textures, as a RAM decode: None when the
+    /// card is gone, the texture was shrunk to fit, or it is a Lottie.
+    fn read_back_current(&self) -> Option<(Entry, Arc<Decoded>)> {
+        if std::env::var_os("ARKIMAGE_NO_READBACK").is_some() {
+            return None;
+        }
+        let (e, d) = self.current.clone()?;
+        if d.lottie.is_some() || d.frames.iter().any(|f| f.gpu.as_ref().is_none_or(|t| t.shrink > 1.0)) {
+            return None;
+        }
+        let t0 = Instant::now();
+        let mut frames = Vec::with_capacity(d.frames.len());
+        for f in &d.frames {
+            let img = crate::gpu::read_tex(f.gpu.as_ref()?)?;
+            frames.push(decode::Frame { img: Arc::new(img), delay_ms: f.delay_ms, gpu: None });
+        }
+        crate::trace(&format!("gpu off: {} read back from the card in {} ms", e.name(), t0.elapsed().as_millis()));
+        Some((e, Arc::new(Decoded { frames, format: d.format.clone(), file_size: d.file_size, modified: d.modified, exif: d.exif.clone(), orig_w: d.orig_w, orig_h: d.orig_h, orient: d.orient, lottie: None })))
     }
 
     /// Test hook ARKIMAGE_GPU_SELFTEST: the GPU's full-quality shrink against the
@@ -6321,6 +6347,16 @@ impl App {
                 pinch_hook_at = Some(now + Duration::from_millis(8));
             } else if now < start {
                 pinch_hook_at = Some(start);
+            }
+        }
+        // test hook: ARKIMAGE_TEST_GPU_OFF_MS=<n> turns the GPU off n ms after start
+        if let Some(ms) = std::env::var("ARKIMAGE_TEST_GPU_OFF_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            static DONE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+            let first = crate::T0.get().is_some_and(|t| t.elapsed().as_millis() as u64 >= ms) && DONE.lock().is_ok_and(|mut d| !d.contains(&(self.id as usize)) && { d.push(self.id as usize); true });
+            if first {
+                crate::trace(&format!("test: gpu off in window {}", self.id));
+                self.cfg.gpu = false;
+                self.request_redraw();
             }
         }
         // test hook: ARKIMAGE_TEST_NEXT_MS=<n> steps to the next image n ms after start

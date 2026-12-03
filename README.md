@@ -37,21 +37,28 @@ macOS 11 or later on Apple Silicon.
 
 ## Features
 
-- Opens JPEG, PNG, GIF and APNG, WebP, BMP, TIFF, TGA, DDS, ICO, PNM, HDR, EXR, QOI,
+- Opens JPEG, PNG, GIF and APNG, WebP, AVIF, BMP, TIFF, TGA, DDS, ICO, PNM, HDR, EXR, QOI,
   PSD and PSB, HEIC/HEIF, SVG/SVGZ, and Lottie animations (`.lottie` and Lottie `.json`).
 - Plays GIF, APNG, WebP and Lottie animations with a scrub bar, a frame counter and
   playback speeds from 0.25× to 4×.
 - Reads images straight from ZIP/CBZ, RAR/CBR and 7z/CB7 archives, including archives inside archives.
+- Draws on the graphics card (DirectX 12 on Windows, Metal on the Mac), or on the processor
+  if you turn it off. Windows behind others give their graphics memory back.
 - One process serves every window: images open in a shared cache and are never decoded twice.
 - Preloads the next images in the direction you browse.
-- Thumbnail grid with a disk cache.
-- Filter presets: 21 resize kernels (Nearest to Lanczos6, Mitchell, Area, Kaiser, FSR 1 EASU, EWA LanczosSharp, Scale2x and Eagle), Clamp Ringing and an adjustable sharpen.
+- Thumbnail grid with a disk cache; select more than one image.
+- Filters page: 21 resize kernels (Nearest to Lanczos6, Mitchell, Area, Kaiser, FSR 1 EASU,
+  EWA LanczosSharp, Scale2x and Eagle), sharpening, grain smoothing and halo prevention.
+  Save your own presets, and hold a button to compare before and after.
 - Zoom to a rectangle: drag over the image, or hold the right button and drag when zoomed in.
+- Slide between images, and read comics right to left.
 - Touchpad: pinch to zoom, swipe sideways with two fingers for the previous or next image.
 - Double-click the image at fit or 100% to go full screen.
 - Remembers each window's size, position, monitor and state.
+- Windows 11: acrylic glass behind a single window.
 - Recovers on its own: a backup process reopens your windows if the app crashes or hangs.
-- Updates itself from GitHub Releases and reopens your windows after the update.
+- Updates itself from GitHub Releases with a small patch (about 1 MB), and reopens your
+  windows after the update.
 - Custom hotkeys and mouse buttons. Press F1 for the full list, F5 for Settings.
 
 ## Build (Windows)
