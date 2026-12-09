@@ -158,7 +158,9 @@ fn decode_frames(bytes: &[u8], ext: &str) -> Result<(Vec<Frame>, String), String
     if matches!(ext, "svg" | "svgz") {
         return Ok((single(svg(bytes)?), "SVG".into()));
     }
-    if crate::heic::is_heif(bytes) || matches!(ext, "heic" | "heif" | "hif" | "heics" | "heifs" | "avif" | "avifs") {
+    // the content decides; the extension only when the content is no known format. Why: web
+    // downloads named .avif held JPEG or WebP, and the HEIF decoder failed with NoFtypBox
+    if crate::heic::is_heif(bytes) || (matches!(ext, "heic" | "heif" | "hif" | "heics" | "heifs" | "avif" | "avifs") && image::guess_format(bytes).is_err()) {
         return Ok((single(crate::heic::decode(bytes)?), "HEIF".into()));
     }
     match image::guess_format(bytes).ok() {
@@ -472,6 +474,21 @@ pub fn transform(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// A JPEG or PNG named .avif or .heic opens by its content. Why: web downloads named
+    /// .avif held JPEG, and the HEIF decoder failed with NoFtypBox.
+    #[test]
+    fn wrong_extension_opens_by_content() {
+        let img = RgbaImage::from_pixel(8, 6, image::Rgba([200, 40, 10, 255]));
+        for fmt in [ImageFormat::Jpeg, ImageFormat::Png] {
+            let mut buf = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img.clone()).to_rgb8().write_to(&mut buf, fmt).unwrap();
+            for ext in ["avif", "heic"] {
+                let (frames, name) = decode_frames(buf.get_ref(), ext).unwrap_or_else(|e| panic!("{fmt:?} as .{ext}: {e}"));
+                assert_eq!((frames[0].img.width(), frames[0].img.height()), (8, 6), "{fmt:?} as .{ext} ({name})");
+            }
+        }
+    }
 
     /// The band path's thumbnail (running row, folded per thumbnail row) against a
     /// per-pixel sum of every pixel into its cell: real photos and 1 px stripes. Must be

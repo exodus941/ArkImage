@@ -907,6 +907,7 @@ impl Gpu {
     /// for each band to finish, with every window's frames on the same queue, made a
     /// 6000x4000 JPEG take 170 ms in uploads against 51 ms of decoding.)
     pub fn write_band(&self, tex: &wgpu::Texture, rows: &[u8], w: u32, y: u32, n: u32, prev: Option<wgpu::SubmissionIndex>) -> wgpu::SubmissionIndex {
+        let guard = SUBMIT.read();
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: 0, y, z: 0 }, aspect: wgpu::TextureAspect::All },
             rows,
@@ -914,6 +915,7 @@ impl Gpu {
             wgpu::Extent3d { width: w, height: n, depth_or_array_layers: 1 },
         );
         let idx = self.queue.submit([]);
+        drop(guard);
         if let Some(p) = prev {
             let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(p), timeout: None });
         }
@@ -935,6 +937,7 @@ impl Gpu {
     /// After the last band: the mipmaps, and the texture as a shared image.
     pub fn finish_tex(&self, tex: wgpu::Texture, w: u32, h: u32, shrink: f64) -> Tex {
         let mips = tex.mip_level_count();
+        let _guard = SUBMIT.read();
         // mipmaps: each level a bilinear half of the one above
         let mut enc = self.device.create_command_encoder(&Default::default());
         let u = self.uniform(&f32s(&[0.0; 4]));
@@ -1178,8 +1181,25 @@ pub fn read_tex(t: &Tex) -> Option<RgbaImage> {
 /// configure can fail ("Failed to wait for GPU to come idle before reconfiguring the
 /// Surface"); the surface is then unconfigured, and asking it for a texture is fatal in
 /// wgpu: the app aborted inside AppKit's start-up callback (2026-11-18, 100-window run).
+/// Decoder threads send band uploads to the queue under the read side; a surface
+/// configure takes the write side. Why: configure waits for the queue to empty and fails
+/// when another thread submits meanwhile (40 windows opening: 5 to 8 failed configures).
+static SUBMIT: SubmitLock = SubmitLock(std::sync::RwLock::new(()));
+
+struct SubmitLock(std::sync::RwLock<()>);
+
+impl SubmitLock {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 fn configure(surface: &wgpu::Surface<'static>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> bool {
     let t0 = std::time::Instant::now();
+    let _guard = SUBMIT.write();
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     surface.configure(device, config);
     let r = pollster::block_on(scope.pop());
