@@ -60,6 +60,25 @@ fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bo
         .unwrap_or(0);
     let (t, c) = (w(text), w(title));
     crate::trace(&format!("message box '{title}', owner {owner:#x}"));
+    // Shown, the dialog goes on top of every window and takes the focus. Why: once a Delete
+    // question stayed behind the other windows; it blocks them all while it waits, so
+    // every window looked frozen until it came up much later.
+    extern "system" fn on_event(h: isize, msg: u32, _w: usize, _l: isize, _data: isize) -> i32 {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
+            fn SetForegroundWindow(h: isize) -> i32;
+        }
+        // TDN_CREATED; HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE
+        if msg == 0 {
+            unsafe {
+                SetWindowPos(h, -1, 0, 0, 0, 0, 0x3);
+                SetForegroundWindow(h);
+            }
+            crate::trace("message box shown, on top");
+        }
+        0
+    }
     // A task dialog plays a sound only for its own icon ids (TD_WARNING_ICON and so on).
     // The same system icon passed as a handle (IDI_INFORMATION 32516, IDI_WARNING 32515,
     // IDI_ERROR 32513) shows the same picture and plays nothing.
@@ -93,7 +112,7 @@ fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bo
         collapse_label: std::ptr::null(),
         footer_icon: 0,
         footer: std::ptr::null(),
-        callback: std::ptr::null(),
+        callback: on_event as *const c_void,
         callback_data: 0,
         width: 0,
     };
@@ -107,7 +126,8 @@ fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bo
             Kind::Warn => 0x30,
             Kind::Error => 0x10,
         };
-        let ty = icon | if yes_no { 0x4 } else { 0 } | 0x10000;
+        // MB_SETFOREGROUND 0x10000, MB_TOPMOST 0x40000
+        let ty = icon | if yes_no { 0x4 } else { 0 } | 0x10000 | 0x40000;
         r = unsafe { MessageBoxW(owner, t.as_ptr(), c.as_ptr(), ty) };
     }
     crate::trace(&format!("message box '{title}' returned {r}"));

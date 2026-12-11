@@ -127,6 +127,27 @@ fn fade_window(w: &Window, to: f32, secs: f32) {
     });
 }
 
+/// True when the point (physical px) lies on another monitor than the window in front.
+#[cfg(windows)]
+fn other_monitor_than_foreground(x: i32, y: i32) -> bool {
+    #[repr(C)]
+    struct Pt {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn MonitorFromWindow(h: isize, f: u32) -> isize;
+        fn MonitorFromPoint(p: Pt, f: u32) -> isize;
+    }
+    // MONITOR_DEFAULTTONEAREST
+    unsafe {
+        let fg = GetForegroundWindow();
+        fg != 0 && MonitorFromWindow(fg, 2) != MonitorFromPoint(Pt { x, y }, 2)
+    }
+}
+
 /// Hide a shown window from the screen without hiding it from the system (DWM cloak),
 /// so it can paint its first frame unseen.
 #[cfg(windows)]
@@ -668,6 +689,10 @@ pub struct App {
     /// Windows: covered, with its swap chain dropped and the window cloaked; it shows
     /// again after its first new frame, so no unpainted (white) frame shows.
     park_cloaked: bool,
+    /// When a cloaked window was last uncovered: past 250 ms it is shown without its frame.
+    uncovered_at: Option<Instant>,
+    /// Opened on another monitor than the one in use: shown without taking the focus.
+    opens_quietly: bool,
     /// GPU path: this window gave its full texture back (covered, or past the budget) and
     /// shows its screen-sized copy, or the thumbnail; it decodes again when used.
     stripped: bool,
@@ -1009,6 +1034,8 @@ impl App {
             gpu_cfg: true,
             occluded: false,
             park_cloaked: false,
+            uncovered_at: None,
+            opens_quietly: false,
             stripped: false,
             occ_checked: Instant::now(),
             gpu_img: None,
@@ -1327,6 +1354,14 @@ impl App {
             Some(i) => {
                 pl.index = i;
                 self.update_wanted();
+                self.update_title();
+                // a covered window keeps the new list and loads nothing until it is shown.
+                // Why: each delete rebuilt the folder list, and all 70 windows decoded their
+                // image again; meanwhile the next Delete question never appeared, and every
+                // window froze behind it
+                if self.occluded {
+                    return true;
+                }
                 self.preload();
                 self.update_title();
                 self.request_redraw();
@@ -1878,9 +1913,25 @@ impl App {
                 }
             }
         } else {
+            self.uncovered_at = Some(Instant::now());
             self.unstrip();
             self.request_redraw();
         }
+    }
+
+    /// Windows: show a cloaked window that is no longer covered, without waiting for its
+    /// frame. Why: a cloaked window's frame can report "occluded" and never present, and
+    /// the window then stayed invisible; every other window froze behind its dialog.
+    #[cfg(windows)]
+    fn uncloak(&mut self, why: &str) {
+        if !self.park_cloaked {
+            return;
+        }
+        self.park_cloaked = false;
+        if let Some(w) = &self.window {
+            cloak(w, false);
+        }
+        crate::trace(&format!("window {} shown: {why}", self.id));
     }
 
     /// The view transform for the GPU.
@@ -1965,6 +2016,23 @@ impl App {
 
     /// Zoom so the window shows the rectangle between two window points, as large as
     /// fits (the tighter of its width and height decides), centred.
+    /// The image's box on screen, within the window: (x0, y0, x1, y1).
+    fn image_box(&self) -> Option<(f64, f64, f64, f64)> {
+        let l = self.layout?;
+        Some((l.ox.max(0.0), l.oy.max(0.0), (l.ox + l.sw).min(l.ww), (l.oy + l.sh).min(l.wh)))
+    }
+
+    fn on_image(&self, p: (f64, f64)) -> bool {
+        self.image_box().is_some_and(|(x0, y0, x1, y1)| p.0 >= x0 && p.0 <= x1 && p.1 >= y0 && p.1 <= y1)
+    }
+
+    fn clamp_to_image(&self, p: (f64, f64)) -> (f64, f64) {
+        match self.image_box() {
+            Some((x0, y0, x1, y1)) => (p.0.clamp(x0, x1.max(x0)), p.1.clamp(y0, y1.max(y0))),
+            None => p,
+        }
+    }
+
     fn zoom_to_rect(&mut self, a: (f64, f64), b: (f64, f64)) {
         let Some(l) = self.layout else { return };
         let (rw, rh) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
@@ -2510,6 +2578,11 @@ impl App {
     fn cpu_surface(&mut self) {
         let Some(win) = self.window.clone() else { return };
         self.gpu = None;
+        // a covered GPU window is cloaked until its next GPU frame, which never comes on
+        // the processor path: show it now. Why: after the GPU went off, 18 of 20 covered
+        // windows stayed cloaked, and a raised window showed nothing and took no input.
+        #[cfg(windows)]
+        self.uncloak("processor drawing");
         let ctx = softbuffer::Context::new(win.clone()).expect("softbuffer context");
         let surface = softbuffer::Surface::new(&ctx, win.clone()).expect("softbuffer surface");
         // the GPU's layer would stay under this one with its last frame (see mac.rs)
@@ -2874,20 +2947,28 @@ impl App {
                 self.unpainted = None;
                 crate::trace("present");
                 #[cfg(windows)]
-                if self.park_cloaked {
-                    self.park_cloaked = false;
-                    if let Some(w) = &self.window {
-                        cloak(w, false);
-                    }
-                    crate::trace(&format!("window {} shown after its first frame", self.id));
-                }
+                self.uncloak("after its first frame");
                 self.reveal_if_ready(false);
             }
             Some(Err(crate::gpu::Fail::Skip)) | None => {}
             // the same state the covered check reads: covered now, not at the next check
             // half a second later (meanwhile the repaint failsafe asked again 4 times a
             // second, and 100 covered windows drew 100 frames a second at idle)
-            Some(Err(crate::gpu::Fail::Occluded)) => self.set_covered(true),
+            Some(Err(crate::gpu::Fail::Occluded)) => {
+                // Windows: a cloaked window reports occluded itself. Only the window check
+                // decides: re-covering on this report kept a raised window cloaked for good.
+                #[cfg(windows)]
+                {
+                    let covered = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true) || covered_now(w));
+                    if covered {
+                        self.set_covered(true);
+                    } else {
+                        self.uncloak("frame occluded, window not covered");
+                    }
+                }
+                #[cfg(not(windows))]
+                self.set_covered(true);
+            }
             Some(Err(crate::gpu::Fail::Lost)) => {
                 // the GPU is gone: this window carries on with the processor
                 crate::trace("gpu lost: processor drawing");
@@ -4084,7 +4165,7 @@ impl App {
     /// `opener` names the control; a click on it within 300 ms of its popup closing
     /// closes rather than reopens.
     fn popup(&mut self, el: &ActiveEventLoop, w: &Arc<Window>, items: Vec<MenuEntry>, x: f32, y: f32, opener: &str) {
-        if self.popup_closed.as_ref().is_some_and(|(t, o, _)| o == opener && t.elapsed() < Duration::from_millis(300)) {
+        if self.popup_closed.as_ref().is_some_and(|(t, o, _)| o == opener && t.elapsed() < Duration::from_millis(250)) {
             // a dropped opener must not leave its placement for the next menu, or a later
             // right-click opens above and beside the cursor as if over the button
             self.popup_select = None;
@@ -5773,6 +5854,16 @@ impl App {
                 .with_position(winit::dpi::PhysicalPosition::new(x, y))
                 .with_inner_size(winit::dpi::PhysicalSize::new(w, h));
         }
+        // a window that opens on another monitor than the one in use shows without taking
+        // the focus from it (the user's request: work there goes on undisturbed)
+        #[cfg(windows)]
+        {
+            self.opens_quietly = restored.is_some_and(|(x, y, w, h)| other_monitor_than_foreground(x + w as i32 / 2, y + h as i32 / 2));
+            crate::trace(&format!("opens on {:?}; another monitor than the one in use: {}", restored, self.opens_quietly));
+            if self.opens_quietly {
+                attrs = attrs.with_active(false);
+            }
+        }
         crate::trace("resumed");
         let win = Arc::new(el.create_window(attrs).expect("create window"));
         self.geom = restored.map(|r| (r.0, r.1, r.2, r.3));
@@ -5832,6 +5923,9 @@ impl App {
     }
 
     pub fn focus(&self) {
+        if self.opens_quietly {
+            return;
+        }
         if let Some(w) = &self.window {
             w.focus_window();
         }
@@ -5915,6 +6009,8 @@ impl App {
             #[cfg(not(any(windows, target_os = "macos")))]
             WindowEvent::Occluded(o) => self.set_covered(o),
             WindowEvent::Focused(true) => {
+                // focused once by the user: later focus requests apply again
+                self.opens_quietly = false;
                 // a focused window is in front: draw it now, not at the next covered check
                 self.set_covered(false);
                 self.unstrip();
@@ -6015,8 +6111,10 @@ impl App {
                 if let (true, Some((sc, sp, moved))) = (self.drag_rect, self.drag) {
                     let moved = moved || (position.x - sc.0).abs() + (position.y - sc.1).abs() > 4.0;
                     self.drag = Some((sc, sp, moved));
-                    if moved {
-                        self.zoom_rect = Some((sc, self.cursor));
+                    // the rectangle lives on the image only: started on the background it
+                    // draws nothing, and its far corner stops at the image's edge
+                    if moved && self.on_image(sc) {
+                        self.zoom_rect = Some((sc, self.clamp_to_image(self.cursor)));
                         if self.right_down {
                             self.right_used = true;
                         }
@@ -6173,12 +6271,15 @@ impl App {
                         self.request_redraw();
                         return;
                     }
-                    if let Some(((sx, sy), _, moved)) = self.drag.take() {
+                    if let Some((_, _, moved)) = self.drag.take() {
                         let rect = self.drag_rect && moved;
                         self.drag_rect = false;
-                        self.zoom_rect = None;
+                        let zr = self.zoom_rect.take();
                         if rect {
-                            self.zoom_to_rect((sx, sy), self.cursor);
+                            // the rectangle as drawn, inside the image; none drawn, no zoom
+                            if let Some((a, b)) = zr {
+                                self.zoom_to_rect(a, b);
+                            }
                             self.request_redraw();
                             return;
                         }
@@ -6318,8 +6419,24 @@ impl App {
                 self.strip();
             }
         }
+        // uncovered 250 ms ago and still cloaked: show it, framed or not (the user's limit)
+        #[cfg(windows)]
+        let show_at = match self.uncovered_at {
+            Some(t) if self.park_cloaked && !self.occluded => {
+                let at = t + Duration::from_millis(250);
+                if now >= at {
+                    self.uncloak("no frame 250 ms after uncovered");
+                    None
+                } else {
+                    Some(at)
+                }
+            }
+            _ => None,
+        };
         #[cfg(any(windows, target_os = "macos"))]
         let occ_at = self.gpu.is_some().then_some(self.occ_checked);
+        #[cfg(windows)]
+        let occ_at = [occ_at, show_at].into_iter().flatten().min();
         #[cfg(not(any(windows, target_os = "macos")))]
         let occ_at: Option<Instant> = None;
         // test hook: ARKIMAGE_TEST_PINCH_MS=<n> pinches from n ms after start: a zoom step
