@@ -661,3 +661,57 @@ pub fn route_pinches() {
     }
     std::mem::forget(block);
 }
+
+/// The display (CGDirectDisplayID) holding the centre of the frontmost normal window on
+/// screen, of any app; None when there is none.
+pub fn front_window_display() -> Option<u32> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *mut AnyObject;
+        fn CGGetDisplaysWithPoint(p: CgPoint, max: u32, displays: *mut u32, count: *mut u32) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *mut AnyObject);
+    }
+    // kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, front to back
+    let list = unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) };
+    if list.is_null() {
+        return None;
+    }
+    let num = |d: *mut AnyObject, k: &str| -> f64 {
+        let key = NSString::from_str(k);
+        let v: *mut AnyObject = unsafe { msg_send![d, objectForKey: &*key] };
+        if v.is_null() { f64::NAN } else { unsafe { msg_send![v, doubleValue] } }
+    };
+    let mut found = None;
+    let n: usize = unsafe { msg_send![list, count] };
+    for i in 0..n {
+        let w: *mut AnyObject = unsafe { msg_send![list, objectAtIndex: i] };
+        if num(w, "kCGWindowLayer") != 0.0 {
+            continue;
+        }
+        let key = NSString::from_str("kCGWindowBounds");
+        let b: *mut AnyObject = unsafe { msg_send![w, objectForKey: &*key] };
+        if b.is_null() {
+            continue;
+        }
+        let (x, y, bw, bh) = (num(b, "X"), num(b, "Y"), num(b, "Width"), num(b, "Height"));
+        if !(bw > 1.0 && bh > 1.0) {
+            continue;
+        }
+        let (mut d, mut c) = (0u32, 0u32);
+        if unsafe { CGGetDisplaysWithPoint(CgPoint { x: x + bw / 2.0, y: y + bh / 2.0 }, 1, &mut d, &mut c) } == 0 && c == 1 {
+            found = Some(d);
+        }
+        break;
+    }
+    unsafe { CFRelease(list) };
+    found
+}

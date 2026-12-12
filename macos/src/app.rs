@@ -615,6 +615,8 @@ pub struct App {
     /// GPU path: this window gave its full texture back (covered, or past the budget) and
     /// shows its screen-sized copy, or the thumbnail; it decodes again when used.
     stripped: bool,
+    /// Opened on another monitor than the window in front: shown without taking the focus.
+    opens_quietly: bool,
     /// When the covered check last ran (macOS polls it).
     occ_checked: Instant,
     /// This frame's image placement for the GPU: (ox, oy, z, smooth), slide shift of the
@@ -953,6 +955,7 @@ impl App {
             gpu_cfg: true,
             occluded: false,
             stripped: false,
+            opens_quietly: false,
             occ_checked: Instant::now(),
             gpu_img: None,
             gpu_hq: None,
@@ -1269,9 +1272,16 @@ impl App {
         match at {
             Some(i) => {
                 pl.index = i;
+                self.update_title();
+                // a covered window keeps the new list and loads nothing until it is shown.
+                // Why: each delete rebuilt the folder list, and all 70 windows decoded their
+                // image again; meanwhile the next Delete question never appeared, and every
+                // window froze behind it
+                if self.occluded {
+                    return true;
+                }
                 self.update_wanted();
                 self.preload();
-                self.update_title();
                 self.request_redraw();
             }
             None => {
@@ -1893,6 +1903,23 @@ impl App {
         self.view.pan_y = iy * nz - ay;
         self.view.pan_reset = false;
         self.msg(format!("{:.0}%", nz * 100.0));
+    }
+
+    /// The image's box on screen, within the window: (x0, y0, x1, y1).
+    fn image_box(&self) -> Option<(f64, f64, f64, f64)> {
+        let l = self.layout?;
+        Some((l.ox.max(0.0), l.oy.max(0.0), (l.ox + l.sw).min(l.ww), (l.oy + l.sh).min(l.wh)))
+    }
+
+    fn on_image(&self, p: (f64, f64)) -> bool {
+        self.image_box().is_some_and(|(x0, y0, x1, y1)| p.0 >= x0 && p.0 <= x1 && p.1 >= y0 && p.1 <= y1)
+    }
+
+    fn clamp_to_image(&self, p: (f64, f64)) -> (f64, f64) {
+        match self.image_box() {
+            Some((x0, y0, x1, y1)) => (p.0.clamp(x0, x1.max(x0)), p.1.clamp(y0, y1.max(y0))),
+            None => p,
+        }
     }
 
     /// Zoom so the window shows the rectangle between two window points, as large as
@@ -5692,6 +5719,25 @@ impl App {
                 .with_position(winit::dpi::PhysicalPosition::new(x, y))
                 .with_inner_size(winit::dpi::PhysicalSize::new(w, h));
         }
+        // a window that opens on another monitor than the window in front shows without
+        // taking the focus from it (the user's request: work there goes on undisturbed)
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::MonitorHandleExtMacOS;
+            let at = restored.and_then(|(x, y, w, h)| {
+                let (cx, cy) = (x + w as i32 / 2, y + h as i32 / 2);
+                el.available_monitors().find(|m| {
+                    let (p, s) = (m.position(), m.size());
+                    cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
+                })
+            });
+            let front = crate::mac::front_window_display();
+            self.opens_quietly = matches!((at.as_ref().map(|m| m.native_id()), front), (Some(a), Some(f)) if a != f);
+            crate::trace(&format!("opens on {:?} (display {:?}); window in front on display {:?}; quietly: {}", restored, at.as_ref().map(|m| m.native_id()), front, self.opens_quietly));
+            if self.opens_quietly {
+                attrs = attrs.with_active(false);
+            }
+        }
         crate::trace("resumed");
         let win = Arc::new(el.create_window(attrs).expect("create window"));
         self.geom = restored.map(|r| (r.0, r.1, r.2, r.3));
@@ -5751,6 +5797,9 @@ impl App {
     }
 
     pub fn focus(&self) {
+        if self.opens_quietly {
+            return;
+        }
         if let Some(w) = &self.window {
             w.focus_window();
         }
@@ -5834,6 +5883,8 @@ impl App {
             #[cfg(not(any(windows, target_os = "macos")))]
             WindowEvent::Occluded(o) => self.set_covered(o),
             WindowEvent::Focused(true) => {
+                // focused once by the user: later focus requests apply again
+                self.opens_quietly = false;
                 // a focused window is in front: draw it now, not at the next covered check
                 self.set_covered(false);
                 self.unstrip();
@@ -5934,8 +5985,10 @@ impl App {
                 if let (true, Some((sc, sp, moved))) = (self.drag_rect, self.drag) {
                     let moved = moved || (position.x - sc.0).abs() + (position.y - sc.1).abs() > 4.0;
                     self.drag = Some((sc, sp, moved));
-                    if moved {
-                        self.zoom_rect = Some((sc, self.cursor));
+                    // the rectangle lives on the image only: started on the background it
+                    // draws nothing, and its far corner stops at the image's edge
+                    if moved && self.on_image(sc) {
+                        self.zoom_rect = Some((sc, self.clamp_to_image(self.cursor)));
                         if self.right_down {
                             self.right_used = true;
                         }
@@ -6092,12 +6145,15 @@ impl App {
                         self.request_redraw();
                         return;
                     }
-                    if let Some(((sx, sy), _, moved)) = self.drag.take() {
+                    if let Some((_, _, moved)) = self.drag.take() {
                         let rect = self.drag_rect && moved;
                         self.drag_rect = false;
-                        self.zoom_rect = None;
+                        let zr = self.zoom_rect.take();
                         if rect {
-                            self.zoom_to_rect((sx, sy), self.cursor);
+                            // the rectangle as drawn, inside the image; none drawn, no zoom
+                            if let Some((a, b)) = zr {
+                                self.zoom_to_rect(a, b);
+                            }
                             self.request_redraw();
                             return;
                         }

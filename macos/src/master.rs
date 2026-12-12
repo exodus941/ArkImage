@@ -188,6 +188,10 @@ impl Master {
                 total -= x.bytes();
             }
         }
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if LAST.swap(total >> 20, std::sync::atomic::Ordering::Relaxed) != total >> 20 {
+            crate::trace(&format!("cache {} images, {} MB", cache.len(), total >> 20));
+        }
     }
 
     /// A window asked to select every open image of its folder in the file manager.
