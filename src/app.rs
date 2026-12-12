@@ -164,6 +164,25 @@ fn cloak(w: &Window, on: bool) {
     unsafe { DwmSetWindowAttribute(h.hwnd.get(), 13, &v as *const i32 as _, 4) };
 }
 
+/// Puts the window above every other normal window without activating it. Why: a quiet
+/// window (opened on another monitor) opened behind the browser or Explorer there; Windows
+/// raises only an activated window. Topmost and back lifts it without taking the focus.
+#[cfg(windows)]
+fn raise_quietly(w: &Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
+    }
+    let Ok(h) = w.window_handle() else { return };
+    let RawWindowHandle::Win32(h) = h.as_raw() else { return };
+    // HWND_TOPMOST, then HWND_NOTOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+    unsafe {
+        SetWindowPos(h.hwnd.get(), -1, 0, 0, 0, 0, 0x13);
+        SetWindowPos(h.hwnd.get(), -2, 0, 0, 0, 0, 0x13);
+    }
+}
+
 /// macOS: the window's alpha, 0 while it paints its first frame unseen, then 1.
 #[cfg(target_os = "macos")]
 fn cloak(w: &Window, on: bool) {
@@ -5897,6 +5916,10 @@ impl App {
         if let Some(w) = self.window.clone() {
             cloak(&w, true);
             w.set_visible(true);
+            #[cfg(windows)]
+            if self.opens_quietly {
+                raise_quietly(&w);
+            }
             self.reveal_by = Some(Instant::now() + REVEAL_WAIT);
             self.render();
         }

@@ -214,13 +214,22 @@ pub(super) fn see_through(c: &mut Canvas, sf: f32) {
         for (x, p) in row.iter_mut().enumerate() {
             let rgb = *p & 0xFFFFFF;
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let inside = fx > px + r && fx < px + pw - r && fy > py + r && fy < py + ph - r;
-            *p = if !inside && rgb == NO_MICA {
-                let m = |v: u32| v * FRAME_A / 255;
-                FRAME_A << 24 | m(rgb >> 16 & 0xFF) << 16 | m(rgb >> 8 & 0xFF) << 8 | m(rgb & 0xFF)
-            } else {
-                0xFF << 24 | rgb
+            // how much of the pixel the panel's rounded shape covers: the panel is opaque
+            let k = (0.5 - crate::render::sd_rrect(fx, fy, px, py, pw, ph, r)).clamp(0.0, 1.0);
+            if k >= 1.0 {
+                *p = 0xFF << 24 | rgb;
+                continue;
+            }
+            // the frame at FRAME_A over the glass, plus what was drawn on it, added. Why:
+            // only exact NO_MICA pixels turned see-through, so the selected row's
+            // screen-blended strip and a hovered row showed as opaque grey boxes (Mac 1.5.0)
+            let m = |sh: u32| {
+                let (v, n) = ((rgb >> sh & 0xFF) as i32, (NO_MICA >> sh & 0xFF) as i32);
+                let over = (n * FRAME_A as i32 / 255 + v - n).clamp(0, 255) as f32;
+                ((over * (1.0 - k) + v as f32 * k).round() as u32) << sh
             };
+            let a = (FRAME_A as f32 + (255 - FRAME_A) as f32 * k).round() as u32;
+            *p = a << 24 | m(16) | m(8) | m(0);
         }
     }
 }
@@ -1089,3 +1098,36 @@ fn ab_tip(c: &mut Canvas, t: &mut Text, st: &DrawState, sf: f32, i: usize, a: f3
     }
 }
 
+
+#[cfg(test)]
+mod see_through_tests {
+    use super::*;
+
+    /// The selected row's strip beside the panel stays see-through: every frame pixel
+    /// comes out at FRAME_A, the panel's inside at 255, and a plain frame pixel as before.
+    /// Why: the strip showed as an opaque grey box on the Mac's glass.
+    #[test]
+    fn selected_strip_keeps_the_glass() {
+        let sf = 2.0;
+        let (w, h) = (1856usize, 1264usize);
+        let mut buf = vec![NO_MICA; w * h];
+        let (px, py, pw, ph) = panel_rect(w as f32, h as f32, sf);
+        let mut c = Canvas { buf: &mut buf, w, h };
+        c.fill_rrect(px, py, pw, ph, PANEL_R * sf, PANEL, 1.0);
+        let (x, y, sw, sh) = (16.0, 40.0, (NAV_W - 16.0) * sf, 72.0);
+        selected_strip(&mut c, x, y, sw, sh, 8.0, sf);
+        see_through(&mut c, sf);
+        let at = |x: usize, y: usize| buf[y * w + x];
+        let plain = at(4, 600);
+        let m = |v: u32| v * FRAME_A / 255;
+        assert_eq!(plain, FRAME_A << 24 | m(0x19) << 16 | m(0x1D) << 8 | m(0x21), "plain frame pixel changed");
+        let mid = (y + sh / 2.0) as usize;
+        for fx in [x as usize + 8, (x + sw * 0.5) as usize, (x + sw) as usize - 4] {
+            assert_eq!(at(fx, mid) >> 24, FRAME_A, "strip pixel at x {fx} is not see-through: {:08x}", at(fx, mid));
+        }
+        // the strip only adds: never darker than the plain frame
+        let s = at((x + sw * 0.8) as usize, mid);
+        assert!((0..3).all(|k| (s >> (8 * k) & 0xFF) >= (plain >> (8 * k) & 0xFF)), "strip {s:08x} darker than frame {plain:08x}");
+        assert_eq!(at((px + pw / 2.0) as usize, (py + ph / 2.0) as usize) >> 24, 0xFF, "panel inside not opaque");
+    }
+}
