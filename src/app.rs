@@ -417,6 +417,8 @@ fn build_menu(items: Vec<MenuEntry>) -> Vec<Box<dyn muda::IsMenuItem>> {
 }
 
 pub enum UserEvent {
+    /// A file from Explorer's Open Selected with ArkImage; the master opens the batch.
+    Selected(PathBuf),
     Loaded(Entry, Result<Arc<Decoded>, String>),
     Skipped(Entry),
     Font(Option<Text>),

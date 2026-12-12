@@ -16,6 +16,15 @@ use crate::source::{ARCHIVE_EXTS, IMAGE_EXTS};
 const APP: &str = "ArkImage";
 const PROG_IMAGE: &str = "ArkImage.Image";
 const PROG_ARCHIVE: &str = "ArkImage.Archive";
+const VERB: &str = "ArkImage.OpenSelected";
+
+/// The installed copy adds Explorer's Open Selected entry if an older install lacks it.
+pub fn ensure_open_selected() {
+    #[cfg(windows)]
+    if running_installed() {
+        reg::ensure_open_selected(&installed_exe());
+    }
+}
 
 fn sandbox() -> Option<PathBuf> {
     std::env::var_os("ARKIMAGE_INSTALL_SANDBOX").map(PathBuf::from)
@@ -93,6 +102,7 @@ mod reg {
         for (e, prog) in &exts {
             classes.create_subkey(format!(".{e}\\OpenWithProgids"))?.0.set_value(*prog, &"")?;
         }
+        open_selected_verb(&classes, &exe_s, &exts)?;
         // the app itself, for "Open with > Choose another app"
         let (app, _) = classes.create_subkey("Applications\\ArkImage.exe")?;
         app.set_value("FriendlyAppName", &APP)?;
@@ -130,9 +140,44 @@ mod reg {
         Ok(())
     }
 
+    /// "Open Selected with ArkImage" on every supported file type. Why: Explorer drops its
+    /// Open entry past 15 selected files; MultiSelectModel Player keeps this one for any
+    /// count. Explorer starts one `--selected` process per file; the master opens the batch.
+    fn open_selected_verb(classes: &RegKey, exe_s: &str, exts: &[(&str, &str)]) -> std::io::Result<()> {
+        let cmd = format!("\"{exe_s}\" --selected \"%1\"");
+        for (e, _) in exts {
+            let (k, _) = classes.create_subkey(format!("SystemFileAssociations\\.{e}\\shell\\{VERB}"))?;
+            k.set_value("MUIVerb", &"Open Selected with ArkImage")?;
+            k.set_value("MultiSelectModel", &"Player")?;
+            k.set_value("Icon", &format!("\"{exe_s}\",0"))?;
+            k.create_subkey("command")?.0.set_value("", &cmd)?;
+        }
+        Ok(())
+    }
+
+    /// An install from before the menu entry existed: add it (the updater replaces the exe
+    /// and never runs the install).
+    pub fn ensure_open_selected(exe: &std::path::Path) {
+        let Ok(sw) = software() else { return };
+        let probe = format!("Classes\\SystemFileAssociations\\.jpg\\shell\\{VERB}\\command");
+        let want = format!("\"{}\" --selected \"%1\"", exe.display());
+        let have: Option<String> = sw.open_subkey(&probe).ok().and_then(|k| k.get_value("").ok());
+        if have.as_deref() == Some(want.as_str()) {
+            return;
+        }
+        let exts: Vec<(&str, &str)> = IMAGE_EXTS.iter().filter(|e| !crate::source::NOT_ASSOCIATED.contains(e)).map(|e| (*e, PROG_IMAGE)).chain(ARCHIVE_EXTS.iter().map(|e| (*e, PROG_ARCHIVE))).collect();
+        if let Ok((classes, _)) = sw.create_subkey("Classes") {
+            let r = open_selected_verb(&classes, &exe.display().to_string(), &exts);
+            crate::trace(&format!("added Open Selected with ArkImage: {r:?}"));
+        }
+    }
+
     pub fn unregister() -> std::io::Result<()> {
         let sw = software()?;
         let classes = sw.open_subkey_with_flags("Classes", KEY_ALL_ACCESS)?;
+        for e in IMAGE_EXTS.iter().chain(ARCHIVE_EXTS.iter()) {
+            let _ = classes.delete_subkey_all(format!("SystemFileAssociations\\.{e}\\shell\\{VERB}"));
+        }
         for prog in [PROG_IMAGE, PROG_ARCHIVE] {
             let _ = classes.delete_subkey_all(prog);
         }

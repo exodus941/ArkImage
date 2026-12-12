@@ -11,7 +11,19 @@ pub enum Kind {
 }
 #[cfg(windows)]
 fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bool) -> bool {
+    show_with(parent, title, text, kind, yes_no, None)
+}
+
+/// `labels`: the two buttons' words (answers true, false) in place of Yes and No.
+#[cfg(windows)]
+fn show_with(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bool, labels: Option<(&str, &str)>) -> bool {
     use std::ffi::c_void;
+    // TASKDIALOG_BUTTON, packed as above
+    #[repr(C, packed(1))]
+    struct Button {
+        id: i32,
+        text: *const u16,
+    }
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     // TASKDIALOGCONFIG, packed to 1 byte as in commctrl.h
     #[repr(C, packed(1))]
@@ -88,6 +100,9 @@ fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bo
         Kind::Error => 32513,
     };
     let icon = unsafe { LoadIconW(0, idi as *const u16) };
+    // custom buttons answer IDYES (6) and IDNO (7), as the stock ones
+    let words = labels.map(|(a, b)| (w(a), w(b)));
+    let custom: Vec<Button> = words.as_ref().map(|(a, b)| vec![Button { id: 6, text: a.as_ptr() }, Button { id: 7, text: b.as_ptr() }]).unwrap_or_default();
     let cfg = Config {
         size: std::mem::size_of::<Config>() as u32,
         owner,
@@ -95,14 +110,15 @@ fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bo
         // TDF_USE_HICON_MAIN 0x2, TDF_POSITION_RELATIVE_TO_WINDOW 0x1000
         flags: 0x2 | if owner != 0 { 0x1000 } else { 0 },
         // TDCBF_OK 0x1, TDCBF_YES 0x2, TDCBF_NO 0x4
-        buttons: if yes_no { 0x2 | 0x4 } else { 0x1 },
+        buttons: if !custom.is_empty() { 0 } else if yes_no { 0x2 | 0x4 } else { 0x1 },
         title: c.as_ptr(),
         main_icon: icon,
         instruction: std::ptr::null(),
         content: t.as_ptr(),
-        n_buttons: 0,
-        p_buttons: std::ptr::null(),
-        default_button: 0,
+        n_buttons: custom.len() as u32,
+        p_buttons: if custom.is_empty() { std::ptr::null() } else { custom.as_ptr() as *const c_void },
+        // a custom pair defaults to its second button (Stop): Enter never opens them all
+        default_button: if custom.is_empty() { 0 } else { 7 },
         n_radios: 0,
         p_radios: std::ptr::null(),
         default_radio: 0,
@@ -133,6 +149,16 @@ fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bo
     crate::trace(&format!("message box '{title}' returned {r}"));
     // IDYES = 6
     r == 6
+}
+
+#[cfg(not(windows))]
+fn show_with(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bool, _labels: Option<(&str, &str)>) -> bool {
+    show(parent, title, text, kind, yes_no)
+}
+
+/// A question whose two buttons read `yes` and `no`; true for `yes`.
+pub fn ask_labeled(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes: &str, no: &str) -> bool {
+    show_with(parent, title, text, kind, true, Some((yes, no)))
 }
 
 #[cfg(not(windows))]

@@ -116,6 +116,11 @@ fn main() {
         }
     }
     let mut arg = std::env::args_os().nth(1).map(PathBuf::from);
+    // Explorer's Open Selected with ArkImage starts one process per file
+    if arg.as_deref() == Some(std::path::Path::new("--selected")) {
+        arg = std::env::args_os().nth(2).map(PathBuf::from);
+        ipc::SELECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // Command-line install and uninstall (Apps & features runs `--uninstall`).
     match arg.as_deref().and_then(|a| a.to_str()) {
         // the Explorer select, in its own short-lived process (see reveal::select_in_folder)
@@ -152,6 +157,7 @@ fn main() {
     }
     // A finished update leaves the previous exe as <name>.exe.old: remove it.
     update::cleanup();
+    install::ensure_open_selected();
     // macOS: started from a disk image or a download folder, offer to move to Applications
     #[cfg(target_os = "macos")]
     if arg.as_deref().is_none_or(|a| !a.to_string_lossy().starts_with("--")) && mac::offer_move_to_applications(arg.as_deref()) {

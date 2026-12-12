@@ -30,10 +30,15 @@ pub fn send(line: &str) -> bool {
     conn.read_line(&mut reply).is_ok() && reply.trim() == "ok"
 }
 
+/// Started by Explorer's Open Selected with ArkImage (`--selected <file>`): the file joins
+/// the master's batch ("sel\t<path>") instead of opening at once.
+pub static SELECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Hand `arg` to a running master; true if one took it (this process should exit).
 pub fn forward(arg: &Option<PathBuf>) -> bool {
+    let verb = if SELECTED.load(std::sync::atomic::Ordering::Relaxed) { "sel" } else { "open" };
     let line = match arg.as_ref().and_then(|p| std::path::absolute(p).ok()) {
-        Some(p) => format!("open\t{}", p.display()),
+        Some(p) => format!("{verb}\t{}", p.display()),
         None => "open".to_string(),
     };
     send(&line)
@@ -79,6 +84,7 @@ pub fn serve(listener: Listener, proxy: EventLoopProxy<UserEvent>) {
             let line = line.trim_end_matches(['\r', '\n']);
             let ev = match line.split_once('\t') {
                 Some(("open", p)) => Some(UserEvent::Open(Some(PathBuf::from(p)))),
+                Some(("sel", p)) => Some(UserEvent::Selected(PathBuf::from(p))),
                 None if line == "open" => Some(UserEvent::Open(None)),
                 _ => None,
             };
