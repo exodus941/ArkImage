@@ -715,3 +715,16 @@ pub fn front_window_display() -> Option<u32> {
     unsafe { CFRelease(list) };
     found
 }
+
+/// Show a window above every app's windows without making it key or activating ArkImage.
+/// Why: a window opened quietly (on another display than the window in front) went
+/// behind the other apps' windows there; `set_visible` would make it key instead.
+pub fn order_front_quietly(w: &Window) {
+    let Some(view) = ns_view(w) else { return };
+    unsafe {
+        let win: *mut AnyObject = msg_send![view, window];
+        if !win.is_null() {
+            let _: () = msg_send![win, orderFrontRegardless];
+        }
+    }
+}

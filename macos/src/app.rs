@@ -5732,7 +5732,8 @@ impl App {
                 })
             });
             let front = crate::mac::front_window_display();
-            self.opens_quietly = matches!((at.as_ref().map(|m| m.native_id()), front), (Some(a), Some(f)) if a != f);
+            // test hook: ARKIMAGE_TEST_QUIET opens every window as if on another display
+            self.opens_quietly = std::env::var_os("ARKIMAGE_TEST_QUIET").is_some() || matches!((at.as_ref().map(|m| m.native_id()), front), (Some(a), Some(f)) if a != f);
             crate::trace(&format!("opens on {:?} (display {:?}); window in front on display {:?}; quietly: {}", restored, at.as_ref().map(|m| m.native_id()), front, self.opens_quietly));
             if self.opens_quietly {
                 attrs = attrs.with_active(false);
@@ -5770,6 +5771,13 @@ impl App {
         // presented (render calls reveal_if_ready), at most REVEAL_WAIT later.
         if let Some(w) = self.window.clone() {
             cloak(&w, true);
+            #[cfg(target_os = "macos")]
+            if self.opens_quietly {
+                crate::mac::order_front_quietly(&w);
+            } else {
+                w.set_visible(true);
+            }
+            #[cfg(not(target_os = "macos"))]
             w.set_visible(true);
             self.reveal_by = Some(Instant::now() + REVEAL_WAIT);
             self.render();
