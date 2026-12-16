@@ -54,6 +54,38 @@ static TYPED: Mutex<Vec<(usize, String, usize)>> = Mutex::new(Vec::new());
 /// Views whose Rename field is open.
 static TYPING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
+/// An open Rename field as the Korean input method reads it: the view, the text (UTF-16),
+/// and the selection's start and length.
+struct Mirror {
+    view: usize,
+    text: Vec<u16>,
+    at: usize,
+    len: usize,
+}
+static FIELDS: Mutex<Vec<Mirror>> = Mutex::new(Vec::new());
+
+/// Tell the Korean input method what the field holds now.
+pub fn set_field(w: &Window, text: Vec<u16>, at: usize, len: usize) {
+    let (Some(view), Ok(mut t)) = (ns_view(w), FIELDS.lock()) else { return };
+    let view = view as usize;
+    t.retain(|s| s.view != view);
+    t.push(Mirror { view, text, at, len });
+}
+
+/// The view's Rename field is open and Korean is on.
+unsafe fn korean_field(view: *mut AnyObject) -> bool {
+    let id = view as usize;
+    if !TYPING.lock().is_ok_and(|t| t.contains(&id)) {
+        return false;
+    }
+    let source: Option<String> = unsafe {
+        let ic: *mut AnyObject = msg_send![view, inputContext];
+        let s: *mut NSString = if ic.is_null() { std::ptr::null_mut() } else { msg_send![ic, selectedKeyboardInputSource] };
+        s.as_ref().map(|s| s.to_string())
+    };
+    source.is_some_and(|s| s.starts_with("com.apple.inputmethod.Korean"))
+}
+
 /// While a window's Rename field is open, keep the text the system types into its view.
 /// winit 0.30 passes it on only when an input method was composing: the emoji panel's pick
 /// was lost, and a full-width comma came out as a plain one.
@@ -62,6 +94,47 @@ pub fn take_text(w: &Window, on: bool) {
     struct Range {
         at: usize,
         len: usize,
+    }
+    type Selected = unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> Range;
+    static WINIT_SELECTED: OnceLock<Selected> = OnceLock::new();
+    // Korean puts each letter in at once and then replaces it, so it asks for the caret.
+    // winit has no answer, and the first word came apart ("ㅎㅏㄴ글" for "한글"). The
+    // other input methods compose apart from the text: they keep winit's answer
+    unsafe extern "C-unwind" fn selected(this: *mut AnyObject, cmd: Sel) -> Range {
+        if unsafe { korean_field(this) } {
+            if let Some((at, len)) = FIELDS.lock().ok().and_then(|t| t.iter().find(|s| s.view == this as usize).map(|s| (s.at, s.len))) {
+                return Range { at, len };
+            }
+        }
+        match WINIT_SELECTED.get() {
+            Some(f) => unsafe { f(this, cmd) },
+            None => Range { at: isize::MAX as usize, len: 0 },
+        }
+    }
+    type Substring = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, Range, *mut Range) -> *mut AnyObject;
+    static WINIT_SUBSTRING: OnceLock<Substring> = OnceLock::new();
+    unsafe extern "C-unwind" fn substring(this: *mut AnyObject, cmd: Sel, r: Range, actual: *mut Range) -> *mut AnyObject {
+        if unsafe { korean_field(this) } {
+            let got = FIELDS.lock().ok().and_then(|t| {
+                let f = t.iter().find(|s| s.view == this as usize)?;
+                let a = r.at.min(f.text.len());
+                let b = r.at.saturating_add(r.len).min(f.text.len());
+                (a < b).then(|| (a, b - a, String::from_utf16_lossy(&f.text[a..b])))
+            });
+            let Some((at, len, text)) = got else { return std::ptr::null_mut() };
+            return unsafe {
+                if !actual.is_null() {
+                    actual.write(Range { at, len });
+                }
+                let o: *mut AnyObject = msg_send![class!(NSAttributedString), alloc];
+                let o: *mut AnyObject = msg_send![o, initWithString: &*NSString::from_str(&text)];
+                msg_send![o, autorelease]
+            };
+        }
+        match WINIT_SUBSTRING.get() {
+            Some(f) => unsafe { f(this, cmd, r, actual) },
+            None => std::ptr::null_mut(),
+        }
     }
     type Insert = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Range);
     static WINIT: OnceLock<Insert> = OnceLock::new();
@@ -76,6 +149,17 @@ pub fn take_text(w: &Window, on: bool) {
             if let Some(text) = unsafe { p.as_ref() }.map(|p| p.to_string()) {
                 // NSNotFound (the largest isize): nothing to replace
                 let over = if r.at < isize::MAX as usize { r.len } else { 0 };
+                // the next question comes before the app has taken this text
+                if let Ok(mut t) = FIELDS.lock() {
+                    if let Some(f) = t.iter_mut().find(|s| s.view == id) {
+                        let (a, n) = if r.at < isize::MAX as usize { (r.at, r.len) } else { (f.at, f.len) };
+                        let a = a.min(f.text.len());
+                        let b = a.saturating_add(n).min(f.text.len());
+                        let new: Vec<u16> = text.encode_utf16().collect();
+                        (f.at, f.len) = (a + new.len(), 0);
+                        f.text.splice(a..b, new);
+                    }
+                }
                 if let Ok(mut t) = TYPED.lock() {
                     t.push((id, text, over));
                 }
@@ -98,6 +182,16 @@ pub fn take_text(w: &Window, on: bool) {
             let Some(old) = ffi::method_getImplementation(m) else { return };
             let _ = WINIT.set(std::mem::transmute::<Imp, Insert>(old));
             ffi::method_setImplementation(m, std::mem::transmute::<Insert, Imp>(insert));
+            let m = ffi::class_getInstanceMethod((*view).class(), sel!(selectedRange));
+            if let Some(old) = (!m.is_null()).then(|| ffi::method_getImplementation(m)).flatten() {
+                let _ = WINIT_SELECTED.set(std::mem::transmute::<Imp, Selected>(old));
+                ffi::method_setImplementation(m, std::mem::transmute::<Selected, Imp>(selected));
+            }
+            let m = ffi::class_getInstanceMethod((*view).class(), sel!(attributedSubstringForProposedRange:actualRange:));
+            if let Some(old) = (!m.is_null()).then(|| ffi::method_getImplementation(m)).flatten() {
+                let _ = WINIT_SUBSTRING.set(std::mem::transmute::<Imp, Substring>(old));
+                ffi::method_setImplementation(m, std::mem::transmute::<Substring, Imp>(substring));
+            }
         }
     }
     if let Ok(mut t) = TYPING.lock() {
@@ -108,6 +202,10 @@ pub fn take_text(w: &Window, on: bool) {
     }
     if let Ok(mut t) = TYPED.lock() {
         t.retain(|(v, ..)| *v != view as usize);
+    }
+    // the input method asked about this window before it had a field: let it ask again
+    if on {
+        unsafe { restart_input(msg_send![view, inputContext]) };
     }
 }
 
@@ -132,6 +230,21 @@ pub fn drop_composing(w: &Window) {
         let ic: *mut AnyObject = msg_send![view, inputContext];
         if !ic.is_null() {
             let _: () = msg_send![ic, discardMarkedText];
+            // discarding alone left the Pinyin list on screen: end its session, and begin a new
+            // one so that typing goes on
+            restart_input(ic);
+        }
+    }
+}
+
+/// End the view's input session and begin a new one.
+unsafe fn restart_input(ic: *mut AnyObject) {
+    unsafe {
+        let cur: *mut AnyObject = msg_send![class!(NSTextInputContext), currentInputContext];
+        // another window has the keyboard: nothing of ours is going on
+        if !ic.is_null() && cur == ic {
+            let _: () = msg_send![ic, deactivate];
+            let _: () = msg_send![ic, activate];
         }
     }
 }

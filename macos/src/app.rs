@@ -2267,6 +2267,7 @@ impl App {
         self.ime_at = (0.0, 0.0, 0.0);
         self.modal = Some(crate::install::Card::Rename);
         self.modal_hover = None;
+        self.tell_selection();
         if let Some(w) = &self.window {
             w.set_ime_allowed(true);
             #[cfg(target_os = "macos")]
@@ -2290,13 +2291,14 @@ impl App {
         self.modal_at = None;
         self.modal_hover = None;
         if let Some(w) = &self.window {
-            w.set_ime_allowed(false);
+            // before set_ime_allowed: that empties winit's copy of the composed text, and macOS
+            // then had nothing to drop, so the list stayed on screen after Cancel
             #[cfg(target_os = "macos")]
             {
-                // else its list stayed on screen, and the next Rename went on with the old text
                 crate::mac::drop_composing(w);
                 crate::mac::take_text(w, false);
             }
+            w.set_ime_allowed(false);
             w.set_cursor(CursorIcon::Default);
         }
         self.request_redraw();
@@ -2331,7 +2333,18 @@ impl App {
         if let Some((field, _)) = &mut self.rename {
             f(field);
         }
+        self.tell_selection();
         self.request_redraw();
+    }
+
+    /// macOS: the text and the selection, for the Korean input method (mac::set_field).
+    fn tell_selection(&self) {
+        #[cfg(target_os = "macos")]
+        if let (Some((f, _)), Some(w)) = (&self.rename, &self.window) {
+            let n = |c: &[char]| c.iter().map(|c| c.len_utf16()).sum::<usize>();
+            let (a, b) = f.sel();
+            crate::mac::set_field(w, f.text().encode_utf16().collect(), n(&f.chars[..a]), n(&f.chars[a..b]));
+        }
     }
 
     fn field_clip(&mut self, cut: bool) {
@@ -2350,16 +2363,19 @@ impl App {
         }
     }
 
-    /// The text macOS typed into the field, in its order.
-    pub fn take_typed(&mut self) {
+    /// The text macOS typed into the field, in its order. True: there was some.
+    pub fn take_typed(&mut self) -> bool {
+        #[allow(unused_mut)]
+        let mut any = false;
         #[cfg(target_os = "macos")]
         if let Some(w) = self.window.clone().filter(|_| self.renaming()) {
             let typed = crate::mac::typed(&w);
             // the key that opened the card is still down: its repeats are not a name
             if self.card_key.is_some() {
-                return;
+                return false;
             }
             for (s, over) in typed {
+                any = true;
                 self.with_field(|f| {
                     if over > 0 && f.sel().0 == f.sel().1 {
                         f.anchor = f.caret.saturating_sub(over);
@@ -2368,6 +2384,7 @@ impl App {
                 });
             }
         }
+        any
     }
 
     /// Take what an input method is still composing as typed, and end its composing: a
@@ -2387,7 +2404,7 @@ impl App {
 
     fn field_key(&mut self, el: &ActiveEventLoop, event: &winit::event::KeyEvent) {
         use crate::rename::Move;
-        self.take_typed();
+        let typed = self.take_typed();
         // an input method is composing: the keys are its own
         if self.rename.as_ref().is_some_and(|(f, _)| !f.pre.is_empty()) {
             return;
@@ -2405,6 +2422,10 @@ impl App {
         let word = if mac { alt } else { p };
         let left = if mac && p { Move::Home } else if word { Move::WordLeft } else { Move::Left };
         let right = if mac && p { Move::End } else if word { Move::WordRight } else { Move::Right };
+        // Korean: Backspace took one letter off the syllable (한 to 하); the key is spent
+        if typed && matches!(code, KeyCode::Backspace | KeyCode::Delete) {
+            return;
+        }
         match code {
             KeyCode::Enter | KeyCode::NumpadEnter => return self.modal_button(0),
             KeyCode::Escape => return self.modal_button(1),
@@ -6336,7 +6357,13 @@ impl App {
                     f.pre.clear();
                     f.insert(&s);
                 }
-                winit::event::Ime::Preedit(s, _) => f.pre = s,
+                winit::event::Ime::Preedit(s, _) => {
+                    // composing replaces the selected text at once, as typing does
+                    if f.pre.is_empty() && !s.is_empty() {
+                        f.remove_sel();
+                    }
+                    f.pre = s;
+                }
                 _ => f.pre.clear(),
             }) }
             WindowEvent::CursorEntered { .. } => {
