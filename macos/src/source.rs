@@ -442,14 +442,18 @@ fn slot(dir: &Path) -> Arc<Mutex<Slot>> {
 /// The folder's list in this sort order. `fresh` reads the folder even when a list is
 /// held (a window opening an image, a file gone); otherwise a held list is used as is.
 /// Windows asking at the same moment share one read.
-fn list_dir_shared(dir: &Path, sort: u8, desc: bool, fresh: bool) -> io::Result<Arc<Vec<Entry>>> {
+/// `want`: the file this window shows. A list read while this one waited serves only if it
+/// holds that file: a read begun before a rename lacks the new name, and the image then
+/// jumped to place 1.
+fn list_dir_shared(dir: &Path, sort: u8, desc: bool, fresh: bool, want: Option<&Path>) -> io::Result<Arc<Vec<Entry>>> {
     let slot = slot(dir);
     let seen = slot.try_lock().map(|s| s.gen).ok();
     let mut s = slot.lock().unwrap();
     let held = s.list.upgrade().filter(|_| s.sort == (sort, desc));
     if let Some(l) = &held {
         // not asked to re-read, or another window read it while this one waited
-        if !fresh || seen != Some(s.gen) {
+        let has = || want.is_none_or(|w| l.iter().any(|e| matches!(e, Entry::File(p) if same_name(p, w))));
+        if !fresh || (seen != Some(s.gen) && has()) {
             crate::trace("list shared");
             return Ok(l.clone());
         }
@@ -492,6 +496,14 @@ pub fn retry_changed(dir: &Path) {
 /// Folders whose list was replaced since the last call.
 pub fn changed() -> Vec<PathBuf> {
     std::mem::take(&mut *CHANGED.lock().unwrap())
+}
+
+/// Where to go when the file at `at` of `old` is gone: the next file of the old list that
+/// `new` still holds, else the one before it.
+pub fn next_left(old: &[Entry], at: usize, new: &PosMap) -> usize {
+    let at = at.min(old.len());
+    let after = old.iter().skip(at + 1).find_map(|e| new.get(e));
+    after.or_else(|| old[..at].iter().rev().find_map(|e| new.get(e))).copied().unwrap_or(0)
 }
 
 /// Remove `e` from the held list of `dir`, for every window in it (a file deleted).
@@ -539,7 +551,7 @@ pub fn open_fresh(path: &Path, sort: u8, desc: bool) -> io::Result<Playlist> {
 fn open_list(path: &Path, sort: u8, desc: bool, fresh: bool) -> io::Result<Playlist> {
     let path = std::path::absolute(path)?;
     if path.is_dir() {
-        let entries = list_dir_shared(&path, sort, desc, fresh)?;
+        let entries = list_dir_shared(&path, sort, desc, fresh, None)?;
         return Ok(Playlist { container: path, entries, rev: false, index: 0 });
     }
     if is_archive(&path) {
@@ -550,7 +562,7 @@ fn open_list(path: &Path, sort: u8, desc: bool, fresh: bool) -> io::Result<Playl
         return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
     }
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    let mut entries = list_dir_shared(&dir, sort, desc, fresh).unwrap_or_default();
+    let mut entries = list_dir_shared(&dir, sort, desc, fresh, Some(&path)).unwrap_or_default();
     let index = match entries
         .iter()
         .position(|e| matches!(e, Entry::File(p) if same_name(p, &path)))
@@ -725,6 +737,21 @@ mod tests {
         drop(pl);
         super::release_polled();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_gone_file_gives_way_to_the_next() {
+        use super::{build_pos, next_left, Entry};
+        let l = |s: &str| s.split(' ').map(|n| Entry::File(n.into())).collect::<Vec<_>>();
+        let old = l("a b c d");
+        let at = |i: usize, new: &str| {
+            let n = l(new);
+            n[next_left(&old, i, &build_pos(&n))].name()
+        };
+        assert_eq!(at(1, "a c d"), "c", "the next file");
+        assert_eq!(at(3, "a b c"), "c", "the last file gone: the one before");
+        assert_eq!(at(1, "0 a d e"), "d", "the next one gone too, and files added before it");
+        assert_eq!(at(0, "x y"), "x", "none left of the old list");
     }
 
     #[test]

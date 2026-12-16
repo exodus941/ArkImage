@@ -339,6 +339,8 @@ pub enum UserEvent {
     Update(crate::update::Outcome, bool),
     /// The folder poll replaced the list of at least one open folder.
     Polled,
+    /// macOS: the system typed text into an open Rename field (mac::typed).
+    Typed,
     /// A delete on another thread failed; the message to show.
     DeleteFailed(String),
 }
@@ -683,6 +685,20 @@ pub struct App {
     /// A modal card over the image (install question and its outcome), its button
     /// rectangles from the last frame, and the hovered button.
     modal: Option<crate::install::Card>,
+    /// The Rename card's text field, and the file it renames.
+    rename: Option<(crate::rename::Field, PathBuf)>,
+    /// The file on screen, so it is known again under another name.
+    seen: Option<crate::rename::Seen>,
+    /// The file when the Rename card opened: it may be renamed elsewhere before the user is done.
+    rename_seen: Option<crate::rename::Seen>,
+    /// A card that came while the Rename card was open; it shows after it.
+    held_card: Option<crate::install::Card>,
+    /// The key that opened or closed the Rename card: its repeats do nothing until it is let go.
+    card_key: Option<PhysicalKey>,
+    /// Where the input method was last told the caret is (x, y, height).
+    ime_at: (f32, f32, f32),
+    /// The Rename field's caret showed at the last blink.
+    caret_drawn: bool,
     modal_hits: Vec<(f32, f32, f32, f32)>,
     modal_hover: Option<usize>,
     /// When the modal card appeared, for its 250 ms fade-in.
@@ -1003,6 +1019,13 @@ impl App {
             right_down: false,
             right_used: false,
             modal: None,
+            rename: None,
+            seen: None,
+            rename_seen: None,
+            held_card: None,
+            card_key: None,
+            ime_at: (0.0, 0.0, 0.0),
+            caret_drawn: true,
             modal_hits: Vec::new(),
             modal_hover: None,
             modal_at: None,
@@ -1265,13 +1288,27 @@ impl App {
         }
         let cur = self.cur_entry();
         let at = cur.as_ref().and_then(|c| pos.get(c)).copied();
-        let old = pl.index;
+        // renamed outside the app, or by another window: stay on it
+        if let (None, Some(c)) = (at, &cur) {
+            if self.follow_rename(c) {
+                return true;
+            }
+            // on disk but not in this list yet (read before a rename, or still growing): stay
+            if matches!(c, Entry::File(p) if p.is_file()) {
+                return true;
+            }
+        }
         let Some(pl) = &mut self.playlist else { return true };
+        let next = source::next_left(&pl.entries, pl.index, &pos);
         pl.entries = l;
         self.pos_map = pos;
+        if let Some(i) = at {
+            pl.index = i;
+        }
+        self.forget_gone(dir);
         match at {
-            Some(i) => {
-                pl.index = i;
+            Some(_) => {
+                self.update_wanted();
                 self.update_title();
                 // a covered window keeps the new list and loads nothing until it is shown.
                 // Why: each delete rebuilt the folder list, and all 70 windows decoded their
@@ -1280,14 +1317,11 @@ impl App {
                 if self.occluded {
                     return true;
                 }
-                self.update_wanted();
                 self.preload();
+                self.update_title();
                 self.request_redraw();
             }
-            None => {
-                let i = old.min(pl.entries.len() - 1);
-                self.go_to(i);
-            }
+            None => self.go_to(next),
         }
         true
     }
@@ -2085,15 +2119,23 @@ impl App {
         self.update_title();
     }
 
-    /// The file on screen was deleted outside the app (checked every GONE_EVERY): show the
-    /// first image left in its folder, or close the window when none is left.
+    /// The file on screen was renamed or deleted outside the app (checked every GONE_EVERY):
+    /// show it under its new name, else the next image in its folder, or close the window
+    /// when none is left.
     fn check_gone(&mut self) {
         let Some(e) = self.cur_entry() else { return };
         let p = e.fs_path().to_path_buf();
+        if let Some(s) = crate::rename::Seen::of(&p) {
+            self.seen = Some(s);
+            return;
+        }
         if p.exists() {
             return;
         }
         crate::trace(&format!("gone: {}", p.display()));
+        if self.follow_rename(&e) {
+            return;
+        }
         self.cache.borrow_mut().remove(&e);
         let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
         let entries = if dir.is_dir() { source::open_fresh(&dir, self.cfg.sort, self.cfg.sort_desc).map(|pl| pl.entries).unwrap_or_default() } else { Default::default() };
@@ -2108,7 +2150,318 @@ impl App {
             }
             return;
         }
-        self.set_playlist(Playlist { container: dir, entries, rev: false, index: 0 });
+        // the next image of the folder; a lost archive starts at the folder's first
+        let index = match (&self.playlist, &e) {
+            (Some(pl), Entry::File(_)) => source::next_left(&pl.entries, pl.index, &source::pos_map(&entries)),
+            _ => 0,
+        };
+        self.set_playlist(Playlist { container: dir, entries, rev: false, index });
+    }
+
+    /// `old`, the image on screen, is no longer in its folder under that name: find it under
+    /// its new one and stay on it. False: it was not renamed.
+    fn follow_rename(&mut self, old: &Entry) -> bool {
+        let Some(seen) = self.seen.as_ref().filter(|s| s.path == old.fs_path()) else { return false };
+        let pos = self.pos_map.clone();
+        let Some(new) = seen.renamed(|p| pos.contains_key(&Entry::File(p.to_path_buf()))) else { return false };
+        crate::trace(&format!("renamed: {} is now {}", seen.path.display(), new.display()));
+        self.show_renamed(old, &new)
+    }
+
+    /// Drop the thumbnails of files no longer in `dir`'s list: after two files swapped names,
+    /// Select Image showed each with the other's picture.
+    fn forget_gone(&mut self, dir: &Path) {
+        let pos = &self.pos_map;
+        let keep = |e: &Entry| !matches!(e, Entry::File(p) if p.parent() == Some(dir)) || pos.contains_key(e);
+        self.picker.thumbs.retain(|e, _| keep(e));
+        self.picker.failed.retain(|e| keep(e));
+    }
+
+    /// The image on screen, `old`, is now in the file `new`: take the folder's new list and
+    /// keep the picture, its zoom and its place on screen.
+    fn show_renamed(&mut self, old: &Entry, new: &Path) -> bool {
+        let Ok(mut pl) = source::open_fresh(new, self.cfg.sort, self.cfg.sort_desc) else { return false };
+        // an archive: the same image inside it, read in the same direction
+        if let Entry::Zip { archive, name } = old {
+            let Some(i) = pl.entries.iter().position(|e| matches!(e, Entry::Zip { name: n, .. } if n == name)) else { return false };
+            pl.index = i;
+            if self.rtl_for.as_deref() == Some(archive.as_path()) {
+                self.rtl_for = Some(pl.container.clone());
+                pl.rev = true;
+                pl.index = pl.flip(i);
+            }
+        }
+        let Some(e) = pl.get(pl.index).cloned() else { return false };
+        // saved under the old name just before: the picture on screen is the old one
+        let now = crate::rename::Seen::of(new);
+        let same = match (&self.seen, &now) {
+            (Some(a), Some(b)) => a.unchanged(b),
+            _ => true,
+        };
+        {
+            let mut cache = self.cache.borrow_mut();
+            let d = cache.remove(old);
+            // whatever an earlier file of this name left behind
+            cache.remove(&e);
+            if let Some(d) = d.filter(|_| same) {
+                cache.insert(e.clone(), d);
+            }
+            let mut failed = self.failed.borrow_mut();
+            failed.remove(old);
+            failed.remove(&e);
+        }
+        for k in [old, &e] {
+            self.picker.thumbs.remove(k);
+            self.picker.failed.remove(k);
+        }
+        // an open Rename card goes on with the file's new name
+        if let (Some((_, p)), Entry::File(o)) = (&mut self.rename, old) {
+            if p == o {
+                *p = new.to_path_buf();
+            }
+        }
+        let shown = match &mut self.current {
+            Some((c, _)) if c == old && same => {
+                *c = e;
+                true
+            }
+            _ => false,
+        };
+        self.pos_map = source::pos_map(&pl.entries);
+        let dir = pl.container.clone();
+        self.playlist = Some(pl);
+        self.forget_gone(&dir);
+        self.seen = now;
+        if shown {
+            self.update_wanted();
+            // covered: as adopt(), load nothing until shown
+            if !self.occluded {
+                self.preload();
+            }
+            self.update_title();
+            self.request_redraw();
+        } else {
+            self.show_current();
+        }
+        true
+    }
+
+    // ---------- the Rename window ----------
+
+    fn renaming(&self) -> bool {
+        self.rename.is_some() && matches!(self.modal, Some(crate::install::Card::Rename))
+    }
+
+    fn rename_begin(&mut self) {
+        let Some(e) = self.cur_entry() else { return };
+        let Entry::File(p) = e else {
+            self.msg("This image is inside a compressed file and can't be renamed.");
+            return;
+        };
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let (stem, ext) = crate::rename::split_ext(&name);
+        // a name holds 255 units, its extension included
+        let field = crate::rename::Field::new(stem, 255usize.saturating_sub(ext.encode_utf16().count()));
+        self.rename_seen = crate::rename::Seen::of(&p);
+        self.rename = Some((field, p));
+        self.ime_at = (0.0, 0.0, 0.0);
+        self.modal = Some(crate::install::Card::Rename);
+        self.modal_hover = None;
+        if let Some(w) = &self.window {
+            w.set_ime_allowed(true);
+            #[cfg(target_os = "macos")]
+            crate::mac::take_text(w, true);
+        }
+        self.request_redraw();
+    }
+
+    /// Close the Rename window, renaming the file when `keep`. With no name typed, Rename
+    /// does nothing.
+    fn rename_end_file(&mut self, keep: bool) {
+        if keep {
+            self.ime_finish();
+        }
+        if keep && self.rename.as_ref().is_some_and(|(f, _)| f.name().is_empty()) {
+            return;
+        }
+        let Some((f, mut old)) = self.rename.take() else { return };
+        let seen = self.rename_seen.take();
+        self.modal = self.held_card.take();
+        self.modal_at = None;
+        self.modal_hover = None;
+        if let Some(w) = &self.window {
+            w.set_ime_allowed(false);
+            #[cfg(target_os = "macos")]
+            {
+                // else its list stayed on screen, and the next Rename went on with the old text
+                crate::mac::drop_composing(w);
+                crate::mac::take_text(w, false);
+            }
+            w.set_cursor(CursorIcon::Default);
+        }
+        self.request_redraw();
+        let stem = old.file_name().map(|n| crate::rename::split_ext(&n.to_string_lossy()).0.to_string()).unwrap_or_default();
+        // as it was, the spaces at its ends included: those are dropped only from a new name
+        if !keep || f.text() == stem || f.name() == stem {
+            return;
+        }
+        let cur = Entry::File(old.clone());
+        // renamed elsewhere meanwhile, and another file may have its old name: the number
+        // finds the one this card was opened for
+        if let Some(s) = seen {
+            if !crate::rename::Seen::of(&old).is_some_and(|n| n.same_file(&s)) {
+                let pos = self.pos_map.clone();
+                if let Some(p) = s.renamed(|p| pos.contains_key(&Entry::File(p.to_path_buf()))) {
+                    old = p;
+                }
+            }
+        }
+        match crate::rename::rename(&old, &f.name()) {
+            Ok(new) => {
+                crate::trace(&format!("rename {} to {}", old.display(), new.display()));
+                if new != cur.fs_path() && self.cur_entry().as_ref() == Some(&cur) {
+                    self.show_renamed(&cur, &new);
+                }
+            }
+            Err(err) => self.msg(format!("Rename failed: {err}")),
+        }
+    }
+
+    fn with_field(&mut self, f: impl FnOnce(&mut crate::rename::Field)) {
+        if let Some((field, _)) = &mut self.rename {
+            f(field);
+        }
+        self.request_redraw();
+    }
+
+    fn field_clip(&mut self, cut: bool) {
+        let Some(s) = self.rename.as_ref().and_then(|(f, _)| f.selected()) else { return };
+        let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(s)).is_ok();
+        if cut && ok {
+            self.with_field(|f| {
+                f.remove_sel();
+            });
+        }
+    }
+
+    fn field_paste(&mut self) {
+        if let Ok(s) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            self.with_field(|f| f.insert(&s));
+        }
+    }
+
+    /// The text macOS typed into the field, in its order.
+    pub fn take_typed(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(w) = self.window.clone().filter(|_| self.renaming()) {
+            let typed = crate::mac::typed(&w);
+            // the key that opened the card is still down: its repeats are not a name
+            if self.card_key.is_some() {
+                return;
+            }
+            for (s, over) in typed {
+                self.with_field(|f| {
+                    if over > 0 && f.sel().0 == f.sel().1 {
+                        f.anchor = f.caret.saturating_sub(over);
+                    }
+                    f.insert(&s);
+                });
+            }
+        }
+    }
+
+    /// Take what an input method is still composing as typed, and end its composing: a
+    /// click on Rename lost it, and a click in the field put it in the wrong place.
+    fn ime_finish(&mut self) {
+        self.take_typed();
+        let Some((f, _)) = self.rename.as_mut().filter(|(f, _)| !f.pre.is_empty()) else { return };
+        let s = std::mem::take(&mut f.pre);
+        f.insert(&s);
+        if let Some(w) = &self.window {
+            #[cfg(target_os = "macos")]
+            crate::mac::drop_composing(w);
+            w.set_ime_allowed(false);
+            w.set_ime_allowed(true);
+        }
+    }
+
+    fn field_key(&mut self, el: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        use crate::rename::Move;
+        self.take_typed();
+        // an input method is composing: the keys are its own
+        if self.rename.as_ref().is_some_and(|(f, _)| !f.pre.is_empty()) {
+            return;
+        }
+        // the emoji panel and touch keyboards send text with no key of its own
+        let PhysicalKey::Code(code) = event.physical_key else {
+            if let Some(s) = event.text.as_ref().filter(|_| cfg!(not(target_os = "macos"))) {
+                self.with_field(|f| f.insert(s));
+            }
+            return;
+        };
+        let (p, alt, sh) = (self.primary(), self.mods.alt_key(), self.mods.shift_key());
+        // words move with Ctrl, on macOS with Option; there Cmd goes to the ends
+        let mac = cfg!(target_os = "macos");
+        let word = if mac { alt } else { p };
+        let left = if mac && p { Move::Home } else if word { Move::WordLeft } else { Move::Left };
+        let right = if mac && p { Move::End } else if word { Move::WordRight } else { Move::Right };
+        match code {
+            KeyCode::Enter | KeyCode::NumpadEnter => return self.modal_button(0),
+            KeyCode::Escape => return self.modal_button(1),
+            KeyCode::ArrowLeft => return self.with_field(|f| f.go(left, sh)),
+            KeyCode::ArrowRight => return self.with_field(|f| f.go(right, sh)),
+            KeyCode::Home | KeyCode::ArrowUp => return self.with_field(|f| f.go(Move::Home, sh)),
+            KeyCode::End | KeyCode::ArrowDown => return self.with_field(|f| f.go(Move::End, sh)),
+            KeyCode::Backspace => return self.with_field(|f| f.delete(left)),
+            KeyCode::Delete => return self.with_field(|f| f.delete(right)),
+            KeyCode::ContextMenu => {
+                let r = self.rename.as_ref().map(|(f, _)| f.rect).unwrap_or_default();
+                return self.show_menu(el, "field", r.0, r.3);
+            }
+            _ => {}
+        }
+        // Ctrl+Alt is AltGr: it types
+        if p && (mac || !alt) {
+            // the letter on the key; on a non-Latin layout the key's place
+            let ch = match &event.logical_key {
+                Key::Character(s) if s.is_ascii() => s.chars().next().map(|c| c.to_ascii_lowercase()),
+                _ => match code {
+                    KeyCode::KeyA => Some('a'),
+                    KeyCode::KeyC => Some('c'),
+                    KeyCode::KeyV => Some('v'),
+                    KeyCode::KeyX => Some('x'),
+                    _ => None,
+                },
+            };
+            match ch {
+                Some('a') => self.with_field(|f| f.select_all()),
+                Some('c') => self.field_clip(false),
+                Some('v') => self.field_paste(),
+                Some('x') => self.field_clip(true),
+                _ => {}
+            }
+            return;
+        }
+        // macOS: the text comes from the system (mac::take_text), not from the key: the key
+        // gave a plain letter for Option+E, Ctrl+A and Cmd+Option+V, over the selected name
+        if mac {
+            if self.mods.control_key() && !p {
+                match code {
+                    KeyCode::KeyA => self.with_field(|f| f.go(Move::Home, sh)),
+                    KeyCode::KeyE => self.with_field(|f| f.go(Move::End, sh)),
+                    KeyCode::KeyB => self.with_field(|f| f.go(Move::Left, sh)),
+                    KeyCode::KeyF => self.with_field(|f| f.go(Move::Right, sh)),
+                    KeyCode::KeyH => self.with_field(|f| f.delete(Move::Left)),
+                    KeyCode::KeyD => self.with_field(|f| f.delete(Move::Right)),
+                    KeyCode::KeyK => self.with_field(|f| f.delete(Move::End)),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if let Some(s) = &event.text {
+            self.with_field(|f| f.insert(s));
+        }
     }
 
     fn remove_current_from_list(&mut self) {
@@ -3233,13 +3586,23 @@ impl App {
             }
         }
         if let Some(m) = &self.modal {
+            let rename = matches!(m, crate::install::Card::Rename);
             let (title, body, buttons) = m.content();
             let at = *self.modal_at.get_or_insert_with(Instant::now);
             let a = (at.elapsed().as_secs_f32() / 0.25).min(1.0);
             if a < 1.0 {
                 self.request_redraw();
             }
-            self.modal_hits = crate::ui::modal_card(c, &mut t, sf, &title, &body, &buttons, self.modal_hover, a);
+            let field = if rename { self.rename.as_mut().map(|r| &mut r.0) } else { None };
+            self.modal_hits = crate::ui::modal_card(c, &mut t, sf, &title, &body, field, &buttons, self.modal_hover, a);
+            // an input method opens its list at the caret, not at the window's corner
+            if let (true, Some((f, _)), Some(w)) = (rename, &self.rename, &self.window) {
+                let at = (f.caret_x, f.rect.1, f.rect.3 - f.rect.1);
+                if at != self.ime_at {
+                    self.ime_at = at;
+                    w.set_ime_cursor_area(winit::dpi::PhysicalPosition::new(at.0 as f64, at.1 as f64), winit::dpi::PhysicalSize::new(1.0, at.2 as f64));
+                }
+            }
         } else {
             self.modal_at = None;
         }
@@ -3449,10 +3812,20 @@ impl App {
             s.card_hover = None;
             s.window.request_redraw();
         } else {
-            self.modal = Some(card);
-            self.modal_hover = None;
-            self.request_redraw();
+            self.show_card(card);
         }
+    }
+
+    /// Show a card, or keep it until the Rename card closes: it replaced that card, the
+    /// typed name was lost, and the input method stayed on.
+    fn show_card(&mut self, card: crate::install::Card) {
+        if self.renaming() {
+            self.held_card = Some(card);
+            return;
+        }
+        self.modal = Some(card);
+        self.modal_hover = None;
+        self.request_redraw();
     }
 
     pub fn settings_open(&self) -> bool {
@@ -3461,13 +3834,15 @@ impl App {
 
     /// Show the install card (first run, or Settings > General).
     pub fn show_install(&mut self, reinstall: bool) {
-        self.modal = Some(crate::install::Card::Install(reinstall));
-        self.modal_hover = None;
-        self.request_redraw();
+        self.show_card(crate::install::Card::Install(reinstall));
     }
 
     /// Run a modal card's button: 0 is the primary (rightmost), 1 the other.
     fn modal_button(&mut self, i: usize) {
+        if self.renaming() {
+            self.rename_end_file(i == 0);
+            return;
+        }
         let Some(m) = self.modal.take() else { return };
         self.modal_hover = None;
         self.modal = m.press(i);
@@ -3907,6 +4282,19 @@ impl App {
             ]
         };
         match kind {
+            // the Rename field's own menu
+            "field" => {
+                let sel = self.rename.as_ref().is_some_and(|(f, _)| f.selected().is_some());
+                let any = self.rename.as_ref().is_some_and(|(f, _)| !f.chars.is_empty());
+                let clip = arboard::Clipboard::new().and_then(|mut c| c.get_text()).is_ok_and(|s| !s.is_empty());
+                vec![
+                    I("ed_cut".into(), "Cut".into(), "Ctrl+X", sel),
+                    I("ed_copy".into(), "Copy".into(), "Ctrl+C", sel),
+                    I("ed_paste".into(), "Paste".into(), "Ctrl+V", clip),
+                    S,
+                    I("ed_all".into(), "Select All".into(), "Ctrl+A", any),
+                ]
+            }
             // playback speed: 0.25x to 4x in 0.25 steps
             "speed" => (1..=16)
                 .map(|q| {
@@ -3918,7 +4306,6 @@ impl App {
                 I("open".into(), "Open".into(), "F2", true),
                 I("open_folder".into(), "Open Folder".into(), "F", true),
                 I("pageselect".into(), "Select Image".into(), "Enter", has),
-                I("close".into(), "Close".into(), "F4", has),
                 I("reveal".into(), if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Windows Explorer" }.into(), "Ctrl+Enter", has),
                 I("reveal_all".into(), if cfg!(target_os = "macos") { "Show Open Images from Same Folder in Finder" } else { "Select Open Images from Same Folder in Explorer" }.into(), "", has),
                 S,
@@ -3983,6 +4370,7 @@ impl App {
                 C("info".into(), "File/EXIF Information".into(), "Tab", self.show_info),
                 C("name".into(), "File Name".into(), "Shift+Tab", self.show_name),
                 I("copyinfo".into(), "Copy File Information".into(), "Ctrl+Shift+C", has),
+                I("rename".into(), "Rename".into(), "", has),
                 I("delete".into(), "Delete".into(), "Del", has),
                 Sub("Copy to".into(), {
                     let mut v = vec![
@@ -4012,6 +4400,8 @@ impl App {
                 I("config".into(), "Settings".into(), "F5", true),
                 I("reload".into(), "Reload Settings File".into(), "Shift+F5", true),
                 I("help".into(), "Hotkeys".into(), "F1", true),
+                // beside the other closing entries: near the top it was hit by accident
+                I("close".into(), "Close".into(), "F4", has),
                 I("closedup".into(), crate::install::close_dups_label(crate::install::DUPLICATES.load(std::sync::atomic::Ordering::Relaxed)), "", crate::install::DUPLICATES.load(std::sync::atomic::Ordering::Relaxed) > 0),
                 I("closeall".into(), crate::install::close_all_label(crate::install::OPEN_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)), "", true),
                 I("exit".into(), "Exit".into(), "X", true),
@@ -5242,6 +5632,11 @@ impl App {
                 self.help_at = Instant::now();
                 self.request_redraw();
             }
+            "rename" => self.rename_begin(),
+            "ed_cut" => self.field_clip(true),
+            "ed_copy" => self.field_clip(false),
+            "ed_paste" => self.field_paste(),
+            "ed_all" => self.with_field(|f| f.select_all()),
             "delete" => self.delete_current(),
             "copy1" => self.to_photo_folder(1, false),
             "move1" => self.to_photo_folder(1, true),
@@ -5911,7 +6306,17 @@ impl App {
             // pressed for another window. A held Esc closed every new window on launch.
             WindowEvent::KeyboardInput { is_synthetic: true, .. } => {}
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed {
+                // the repeats of the key that opened or closed the Rename card: a held Esc
+                // closed the window after the card, a held hotkey typed over the name
+                if self.card_key == Some(event.physical_key) && event.repeat {
+                    self.take_typed();
+                    return;
+                }
+                self.card_key = None;
+                let card = self.renaming();
+                if event.state == ElementState::Pressed && self.renaming() {
+                    self.field_key(el, &event);
+                } else if event.state == ElementState::Pressed {
                     let code = match event.physical_key {
                         PhysicalKey::Code(c) => Some(c),
                         _ => None,
@@ -5922,7 +6327,18 @@ impl App {
                     };
                     self.on_key(el, code, ch);
                 }
+                if card != self.renaming() {
+                    self.card_key = Some(event.physical_key);
+                }
             }
+            WindowEvent::Ime(ime) if self.renaming() => { self.take_typed(); self.with_field(|f| match ime {
+                winit::event::Ime::Commit(s) => {
+                    f.pre.clear();
+                    f.insert(&s);
+                }
+                winit::event::Ime::Preedit(s, _) => f.pre = s,
+                _ => f.pre.clear(),
+            }) }
             WindowEvent::CursorEntered { .. } => {
                 self.cursor_in = true;
                 self.request_redraw();
@@ -5968,6 +6384,16 @@ impl App {
             WindowEvent::CursorMoved { position, .. } if self.modal.is_some() => {
                 self.cursor = (position.x, position.y);
                 let (x, y) = (position.x as f32, position.y as f32);
+                if self.renaming() {
+                    let on = self.rename.as_ref().is_some_and(|(f, _)| f.hit(x, y) || f.selecting);
+                    if let Some(w) = &self.window {
+                        w.set_cursor(if on { CursorIcon::Text } else { CursorIcon::Default });
+                    }
+                    if self.rename.as_ref().is_some_and(|(f, _)| f.selecting) {
+                        self.with_field(|f| f.drag(x));
+                        return;
+                    }
+                }
                 let h = self.modal_hits.iter().position(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3);
                 if h != self.modal_hover {
                     self.modal_hover = h;
@@ -6047,8 +6473,28 @@ impl App {
                 }
                 (MouseButton::Left, ElementState::Pressed) if self.modal.is_some() => {
                     let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                    if self.renaming() && self.rename.as_ref().is_some_and(|(f, _)| f.hit(x, y)) {
+                        // the click that closed the field's menu changes nothing
+                        if !self.stale_click() {
+                            let shift = self.mods.shift_key();
+                            self.ime_finish();
+                            self.with_field(|f| f.press(x, shift));
+                        }
+                        return;
+                    }
                     if let Some(i) = self.modal_hits.iter().position(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3) {
                         self.modal_button(i);
+                    }
+                }
+                (MouseButton::Left, ElementState::Released) if self.renaming() => {
+                    if let Some((f, _)) = &mut self.rename {
+                        f.selecting = false;
+                    }
+                }
+                (MouseButton::Right, ElementState::Released) if self.renaming() => {
+                    let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                    if self.rename.as_ref().is_some_and(|(f, _)| f.hit(x, y)) {
+                        self.show_menu(el, "field", x, y);
                     }
                 }
                 (_, _) if self.modal.is_some() => {}
@@ -6183,6 +6629,9 @@ impl App {
                 (MouseButton::Forward, ElementState::Pressed) => self.mouse_bind(el, 4),
                 _ => {}
             },
+            // a card is open: the image behind it stays. The wheel turned the page, and Rename
+            // then renamed a file no longer on screen
+            WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if self.modal.is_some() => {}
             WindowEvent::MouseWheel { delta, .. } if self.picker.open => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 90.0 * self.sf(),
@@ -6406,6 +6855,42 @@ impl App {
                 self.request_redraw();
             }
         }
+        // note the shown file once, to know it again if it is renamed before the next check
+        let noted = match (&self.current, &self.seen) {
+            (Some((e, _)), Some(s)) => e.fs_path() == s.path,
+            (None, _) => true,
+            _ => false,
+        };
+        if !noted {
+            self.seen = self.current.as_ref().and_then(|(e, _)| crate::rename::Seen::of(e.fs_path()));
+        }
+        // another image took the window (a drop, or the file was deleted): its card goes
+        if self.renaming() && self.rename.as_ref().is_some_and(|(_, p)| self.cur_entry().is_none_or(|e| e != Entry::File(p.clone()))) {
+            self.rename_end_file(false);
+        }
+        // an input method finished outside a key press (its list was clicked, the keyboard was
+        // switched): winit kept the old text as composing, ate the next Enter, and after a
+        // switch lost every letter. Turning it off and on clears that
+        #[cfg(target_os = "macos")]
+        if let (true, Some((f, _)), Some(w)) = (self.renaming(), &self.rename, &self.window) {
+            if f.pre.is_empty() && crate::mac::composing(w) {
+                w.set_ime_allowed(false);
+                w.set_ime_allowed(true);
+            }
+        }
+        // the Rename field's caret
+        let caret_at = match &self.rename {
+            Some((f, _)) if !self.occluded && self.renaming() => {
+                let on = f.caret_on();
+                let at = f.blink_at();
+                if on != self.caret_drawn {
+                    self.caret_drawn = on;
+                    self.request_redraw();
+                }
+                Some(at)
+            }
+            _ => None,
+        };
         // a file deleted outside the app is noticed within GONE_EVERY
         let gone_at = self.playlist.is_some().then(|| self.gone_at);
         if gone_at.is_some_and(|t| now >= t) {
@@ -6473,7 +6958,7 @@ impl App {
             self.unpainted = Some(now);
             self.request_redraw();
         }
-        [self.next_frame_at, self.toast.as_ref().map(|t| t.1), fade_at, gone_at, pinch_end, slide_at, ui_at, retry_at, self.fs_restore_at, hook_at, pinch_hook_at, occ_at, self.reveal_by]
+        [caret_at, self.next_frame_at, self.toast.as_ref().map(|t| t.1), fade_at, gone_at, pinch_end, slide_at, ui_at, retry_at, self.fs_restore_at, hook_at, pinch_hook_at, occ_at, self.reveal_by]
             .into_iter()
             .flatten()
             .min()

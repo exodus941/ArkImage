@@ -418,6 +418,7 @@ impl ApplicationHandler<UserEvent> for Master {
                     crate::dialog::tell(None, "Default App", &msg, crate::dialog::Kind::Info);
                 }
             }
+            UserEvent::Typed => self.windows.iter_mut().for_each(|w| w.take_typed()),
             UserEvent::Open(arg) => {
                 // Finder launches the app first and sends the file after: fill the blank
                 // first window instead of opening a second one beside it.

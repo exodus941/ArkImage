@@ -30,6 +30,7 @@ mod lottie;
 mod master;
 mod picker;
 mod psd_fast;
+mod rename;
 mod render;
 mod res2d;
 mod reveal;

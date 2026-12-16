@@ -48,6 +48,94 @@ pub fn hook_open_files(proxy: EventLoopProxy<UserEvent>) {
     }
 }
 
+/// Text the system typed into a view: the view, the text, and how many characters before
+/// the caret it replaces.
+static TYPED: Mutex<Vec<(usize, String, usize)>> = Mutex::new(Vec::new());
+/// Views whose Rename field is open.
+static TYPING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// While a window's Rename field is open, keep the text the system types into its view.
+/// winit 0.30 passes it on only when an input method was composing: the emoji panel's pick
+/// was lost, and a full-width comma came out as a plain one.
+pub fn take_text(w: &Window, on: bool) {
+    #[repr(C)]
+    struct Range {
+        at: usize,
+        len: usize,
+    }
+    type Insert = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Range);
+    static WINIT: OnceLock<Insert> = OnceLock::new();
+    unsafe extern "C-unwind" fn insert(this: *mut AnyObject, cmd: Sel, s: *mut AnyObject, r: Range) {
+        let Some(winit) = WINIT.get() else { return };
+        let id = this as usize;
+        let marked: bool = unsafe { msg_send![this, hasMarkedText] };
+        if !marked && !s.is_null() && TYPING.lock().is_ok_and(|t| t.contains(&id)) {
+            // a plain string, or one with attributes around it
+            let rich: bool = unsafe { msg_send![s, isKindOfClass: class!(NSAttributedString)] };
+            let p: *mut NSString = if rich { unsafe { msg_send![s, string] } } else { s.cast() };
+            if let Some(text) = unsafe { p.as_ref() }.map(|p| p.to_string()) {
+                // NSNotFound (the largest isize): nothing to replace
+                let over = if r.at < isize::MAX as usize { r.len } else { 0 };
+                if let Ok(mut t) = TYPED.lock() {
+                    t.push((id, text, over));
+                }
+                // no key event follows a pick from the emoji panel: wake the app
+                if let Some(Ok(p)) = PROXY.get().map(|p| p.lock()) {
+                    let _ = p.send_event(UserEvent::Typed);
+                }
+            }
+        }
+        unsafe { winit(this, cmd, s, r) }
+    }
+    let Some(view) = ns_view(w) else { return };
+    if on && WINIT.get().is_none() {
+        unsafe {
+            let m = ffi::class_getInstanceMethod((*view).class(), sel!(insertText:replacementRange:));
+            if m.is_null() {
+                return;
+            }
+            // the original first: the new one calls it
+            let Some(old) = ffi::method_getImplementation(m) else { return };
+            let _ = WINIT.set(std::mem::transmute::<Imp, Insert>(old));
+            ffi::method_setImplementation(m, std::mem::transmute::<Insert, Imp>(insert));
+        }
+    }
+    if let Ok(mut t) = TYPING.lock() {
+        t.retain(|v| *v != view as usize);
+        if on {
+            t.push(view as usize);
+        }
+    }
+    if let Ok(mut t) = TYPED.lock() {
+        t.retain(|(v, ..)| *v != view as usize);
+    }
+}
+
+/// The text typed into this window since the last call.
+pub fn typed(w: &Window) -> Vec<(String, usize)> {
+    let (Some(view), Ok(mut t)) = (ns_view(w), TYPED.lock()) else { return Vec::new() };
+    let (mine, rest) = std::mem::take(&mut *t).into_iter().partition(|(v, ..)| *v == view as usize);
+    *t = rest;
+    let mine: Vec<(usize, String, usize)> = mine;
+    mine.into_iter().map(|(_, s, n)| (s, n)).collect()
+}
+
+/// winit still holds composed text for this window.
+pub fn composing(w: &Window) -> bool {
+    ns_view(w).is_some_and(|v| unsafe { msg_send![v, hasMarkedText] })
+}
+
+/// Tell the input method to drop what it is composing: the field took it, or closed.
+pub fn drop_composing(w: &Window) {
+    let Some(view) = ns_view(w) else { return };
+    unsafe {
+        let ic: *mut AnyObject = msg_send![view, inputContext];
+        if !ic.is_null() {
+            let _: () = msg_send![ic, discardMarkedText];
+        }
+    }
+}
+
 /// Select the files in a Finder window, as Explorer's /select does. No process is started.
 pub fn reveal(files: &[PathBuf]) -> bool {
     let urls: Vec<Retained<NSURL>> = files.iter().map(|f| NSURL::fileURLWithPath(&NSString::from_str(&f.to_string_lossy()))).collect();

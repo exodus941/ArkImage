@@ -301,6 +301,8 @@ pub enum Card {
     UpdateFailed(String),
     /// Close All Instances: confirm before every window closes.
     CloseAll(usize),
+    /// Rename the file on screen: the card holds a text field (App::rename).
+    Rename,
 }
 
 /// Open windows, kept by the master each tick; the Close All label names the count.
@@ -359,6 +361,7 @@ impl Card {
                 vec![if *n == 1 { "The ArkImage window closes now.".into() } else { format!("All {n} ArkImage windows close now.") }],
                 vec!["Close All", "Cancel"],
             ),
+            Card::Rename => ("Rename".into(), vec![], vec!["Rename", "Cancel"]),
         }
     }
 
