@@ -39,6 +39,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("rotr", "Rotate 90˚ clockwise"),
     ("rotl", "Rotate 90˚ counter-clockwise"),
     ("clip", "Copy to Clipboard"),
+    ("rename", "Rename"),
     ("delete", "Delete"),
     ("pageselect", "Select Image"),
     ("reveal", "Show in Explorer"),
@@ -161,8 +162,8 @@ mod tests {
         assert_eq!(display(""), "None");
         assert_eq!(label("next10"), "Next 10th Image");
         // 37: the two double-page actions are gone (a saved slot naming one loads as none);
-        // 38 with Close Duplicates
-        assert_eq!(ACTIONS.len(), 38);
+        // 38 with Close Duplicates, 39 with Rename
+        assert_eq!(ACTIONS.len(), 39);
         assert_eq!(label("closedup"), "Close Duplicates");
         assert_eq!(label("next1"), "Do nothing");
     }

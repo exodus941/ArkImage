@@ -2,6 +2,7 @@
 //! Style: dark surfaces, the slate text ramp, Geist / Figtree / Geist Mono, 14/20 rows, 4 px grid.
 
 use crate::icons::Icon;
+use crate::rename::Field;
 use crate::render::{mix, Canvas};
 use crate::text::{Face, Text};
 
@@ -442,9 +443,11 @@ pub fn message_card(c: &mut Canvas, t: &mut Text, sf: f32, lines: &[String], at:
 /// A modal card over a dimmed window: title, body lines, buttons on the right (the first
 /// is primary). Returns each button's rectangle (x0, y0, x1, y1), in button order.
 /// Fades in over 250 ms: `alpha` 0-1 blends the finished card over the frame below it.
-pub fn modal_card(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, body: &[String], buttons: &[&str], hover: Option<usize>, alpha: f32) -> Vec<(f32, f32, f32, f32)> {
+/// With a `field` (the Rename window) a text field takes the place of the body lines.
+#[allow(clippy::too_many_arguments)]
+pub fn modal_card(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, body: &[String], field: Option<&mut Field>, buttons: &[&str], hover: Option<usize>, alpha: f32) -> Vec<(f32, f32, f32, f32)> {
     let below = (alpha < 1.0).then(|| c.buf.to_vec());
-    let rects = modal_card_solid(c, t, sf, title, body, buttons, hover);
+    let rects = modal_card_solid(c, t, sf, title, body, field, buttons, hover);
     if let Some(below) = below {
         let k = (alpha.clamp(0.0, 1.0) * 255.0) as u32;
         // only the pixels the card drew: mixing the whole screen cost about 40 ms a
@@ -502,24 +505,89 @@ fn modal_icon(label: &str) -> Option<crate::icons::Icon> {
         "Cancel" | "Close" => Icon::Close,
         "Install" => Icon::Download,
         "Reinstall" => Icon::RotateCw2,
+        "Rename" => Icon::Pencil,
         _ => return None,
     })
 }
 
-fn modal_card_solid(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, body: &[String], buttons: &[&str], hover: Option<usize>) -> Vec<(f32, f32, f32, f32)> {
+/// A one-line text field, 32 px high as the buttons: accent edge, 8 px inset, the
+/// selection behind the text, the caret. Keeps the caret in view, and notes where each
+/// shown character sits for the mouse.
+fn text_field(c: &mut Canvas, t: &mut Text, sf: f32, f: &mut Field, (x, y, w): (f32, f32, f32)) {
+    let d = |v: f32| v * sf;
+    let (px, lh) = (d(BODY.0), d(BODY.1));
+    let h = d(32.0);
+    f.rect = (x, y, x + w, y + h);
+    c.fill_rrect(x, y, w, h, d(4.0), ACCENT, 1.0);
+    c.fill_rrect(x + sf, y + sf, w - 2.0 * sf, h - 2.0 * sf, d(3.0), 0x10141D, 1.0);
+    // what an input method is composing sits at the caret until it is done
+    let mut chars = f.chars.clone();
+    let pre: Vec<char> = f.pre.chars().collect();
+    let caret = f.caret + pre.len();
+    chars.splice(f.caret..f.caret, pre.iter().copied());
+    let (sa, sb) = if pre.is_empty() { f.sel() } else { (0, 0) };
+    let x0 = x + d(8.0);
+    let room = w - d(16.0);
+    let ws: Vec<f32> = chars.iter().map(|ch| width(t, Face::Regular, &ch.to_string(), px)).collect();
+    // scroll by whole characters: back to the caret, on until it fits, and no further
+    // than the end of the text needs
+    let span = |a: usize, b: usize| ws[a..b].iter().sum::<f32>();
+    f.first = f.first.min(caret);
+    while span(f.first, caret) > room {
+        f.first += 1;
+    }
+    while f.first > 0 && span(f.first - 1, chars.len()) <= room {
+        f.first -= 1;
+    }
+    let mut edges = vec![x0];
+    for cw in &ws[f.first..] {
+        let next = edges[edges.len() - 1] + cw;
+        if next > x0 + room + 0.5 {
+            break;
+        }
+        edges.push(next);
+    }
+    let last = f.first + edges.len() - 1;
+    let at = |i: usize| edges[i.clamp(f.first, last) - f.first];
+    let mid = y + h / 2.0;
+    if sa < sb && at(sb) > at(sa) {
+        c.fill_rrect(at(sa), mid - d(10.0), at(sb) - at(sa), d(20.0), d(2.0), ACCENT_FILL, 1.0);
+    }
+    let s: String = chars[f.first..last].iter().collect();
+    line(c, t, Face::Regular, x0, y + d(6.0), &s, (px, lh), SLATE100);
+    if !pre.is_empty() {
+        let (a, b) = (at(f.caret), at(caret));
+        c.rect_alpha(a as i32, (mid + d(9.0)) as i32, (b - a) as i32, sf.max(1.0) as i32, SLATE400, 255);
+    }
+    if f.caret_on() {
+        c.rect_alpha(at(caret).round() as i32, (mid - d(8.0)) as i32, sf.max(1.0) as i32, d(16.0) as i32, SLATE100, 255);
+    }
+    f.edges = edges;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modal_card_solid(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, body: &[String], field: Option<&mut Field>, buttons: &[&str], hover: Option<usize>) -> Vec<(f32, f32, f32, f32)> {
     let d = |v: f32| v * sf;
     let (bpx, blh) = (d(BODY.0), d(BODY.1));
     // backdrop: black at 70%, so the image still shows through
     c.rect_alpha(0, 0, c.w as i32, c.h as i32, 0x000000, 178);
     let w = d(480.0).min(c.w as f32 - d(32.0)).round();
     let inner = w - d(48.0);
-    let h = (d(24.0) + d(TITLE.1) + d(8.0) + body.len() as f32 * blh + d(24.0) + d(32.0) + d(24.0)).round();
+    // a field stands 16 px under the title, body lines 8
+    let inside = if field.is_some() { d(16.0 + 32.0) } else { d(8.0) + body.len() as f32 * blh };
+    let h = (d(24.0) + d(TITLE.1) + inside + d(24.0) + d(32.0) + d(24.0)).round();
     let (x, y) = (((c.w as f32 - w) / 2.0).round(), ((c.h as f32 - h) / 2.0).round());
     card(c, x, y, w, h, sf, PANEL, LINE);
     let x0 = x + d(24.0);
     let mut top = y + d(24.0);
     line(c, t, Face::Title, x0, top, title, (d(TITLE.0), d(TITLE.1)), SLATE100);
     top += d(TITLE.1 + 8.0);
+    // a name is needed: with none typed the primary button is off
+    let mut off = false;
+    if let Some(f) = field {
+        off = f.name().is_empty() && f.pre.is_empty();
+        text_field(c, t, sf, f, (x0, (top + d(8.0)).round(), inner));
+    }
     for l in body {
         let s = fit_middle(t, Face::Regular, l, bpx, inner);
         line(c, t, Face::Regular, x0, top, &s, (bpx, blh), SLATE300);
@@ -536,13 +604,15 @@ fn modal_card_solid(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, body: &[
         let bw = (cw + d(24.0)).ceil().max(d(96.0));
         let bx = right - bw;
         let hv = hover == Some(i);
-        if i == 0 {
+        if i == 0 && off {
+            c.fill_rrect(bx, by, bw, d(32.0), d(4.0), LINE, 1.0);
+        } else if i == 0 {
             c.fill_rrect(bx, by, bw, d(32.0), d(4.0), if hv { ACCENT_HOVER } else { ACCENT_FILL }, 1.0);
         } else {
             c.fill_rrect(bx, by, bw, d(32.0), d(4.0), LINE, 1.0);
             c.fill_rrect(bx + sf, by + sf, bw - 2.0 * sf, d(32.0) - 2.0 * sf, d(3.0), if hv { PANEL2 } else { 0x10141D }, 1.0);
         }
-        let col = if i == 0 { 0xFFFFFF } else { SLATE200 };
+        let col = if i == 0 && off { SLATE400 } else if i == 0 { 0xFFFFFF } else { SLATE200 };
         let mut lx = (bx + (bw - cw) / 2.0).round();
         if let Some(ic) = icon {
             crate::icons::draw(c, ic, lx + d(8.0), by + d(16.0), d(16.0), col);

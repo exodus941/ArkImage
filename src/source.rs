@@ -494,6 +494,14 @@ pub fn changed() -> Vec<PathBuf> {
     std::mem::take(&mut *CHANGED.lock().unwrap())
 }
 
+/// Where to go when the file at `at` of `old` is gone: the next file of the old list that
+/// `new` still holds, else the one before it.
+pub fn next_left(old: &[Entry], at: usize, new: &PosMap) -> usize {
+    let at = at.min(old.len());
+    let after = old.iter().skip(at + 1).find_map(|e| new.get(e));
+    after.or_else(|| old[..at].iter().rev().find_map(|e| new.get(e))).copied().unwrap_or(0)
+}
+
 /// Remove `e` from the held list of `dir`, for every window in it (a file deleted).
 pub fn remove(dir: &Path, e: &Entry) -> Option<Arc<Vec<Entry>>> {
     let slot = slot(dir);
@@ -725,6 +733,21 @@ mod tests {
         drop(pl);
         super::release_polled();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_gone_file_gives_way_to_the_next() {
+        use super::{build_pos, next_left, Entry};
+        let l = |s: &str| s.split(' ').map(|n| Entry::File(n.into())).collect::<Vec<_>>();
+        let old = l("a b c d");
+        let at = |i: usize, new: &str| {
+            let n = l(new);
+            n[next_left(&old, i, &build_pos(&n))].name()
+        };
+        assert_eq!(at(1, "a c d"), "c", "the next file");
+        assert_eq!(at(3, "a b c"), "c", "the last file gone: the one before");
+        assert_eq!(at(1, "0 a d e"), "d", "the next one gone too, and files added before it");
+        assert_eq!(at(0, "x y"), "x", "none left of the old list");
     }
 
     #[test]

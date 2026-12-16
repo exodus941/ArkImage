@@ -32,6 +32,7 @@ mod picker;
 #[cfg(windows)]
 mod popup_win;
 mod psd_fast;
+mod rename;
 mod render;
 mod res2d;
 mod reveal;

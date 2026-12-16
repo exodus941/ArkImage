@@ -837,7 +837,7 @@ impl Dialog {
             if a < 1.0 {
                 self.window.request_redraw();
             }
-            self.card_hits = crate::ui::modal_card(&mut c, t, sf, &title, &body, &buttons, self.card_hover, a);
+            self.card_hits = crate::ui::modal_card(&mut c, t, sf, &title, &body, None, &buttons, self.card_hover, a);
         } else if self.card.is_none() {
             self.card_at = None;
         }
