@@ -4982,7 +4982,7 @@ impl App {
                             if fresh {
                                 p.name.clear();
                             } else {
-                                p.name.pop();
+                                crate::text::pop_letter(&mut p.name);
                             }
                         }
                     }

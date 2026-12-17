@@ -50,6 +50,26 @@ pub fn allowed(c: char) -> bool {
     !c.is_control() && if cfg!(windows) { !"\\/:*?\"<>|".contains(c) } else { !"/:".contains(c) }
 }
 
+/// The places between whole letters (a base with its marks, an emoji with its parts), from
+/// 0 to the end.
+pub fn letters(chars: &[char]) -> Vec<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let s: String = chars.iter().collect();
+    let mut at = 0;
+    let mut out = vec![0];
+    for g in s.graphemes(true) {
+        at += g.chars().count();
+        out.push(at);
+    }
+    out
+}
+
+/// A script that Backspace takes apart sign by sign, as the system's own fields do: India's
+/// and Southeast Asia's. Elsewhere it takes the whole letter.
+fn by_sign(c: char) -> bool {
+    matches!(c as u32, 0x0900..=0x109F | 0x1780..=0x17FF | 0xA8E0..=0xA8FF)
+}
+
 impl Field {
     /// The whole text selected, the caret at its end.
     pub fn new(s: &str, max: usize) -> Self {
@@ -124,17 +144,22 @@ impl Field {
     /// Backspace and Delete: the selection, else up to where `m` leads.
     pub fn delete(&mut self, m: Move) {
         if self.caret == self.anchor {
-            self.caret = self.target(m);
+            self.caret = match m {
+                Move::Left if self.caret > 0 && by_sign(self.chars[self.caret - 1]) => self.caret - 1,
+                _ => self.target(m),
+            };
         }
         self.remove_sel();
     }
 
     fn target(&self, m: Move) -> usize {
         let (c, n) = (self.caret, self.chars.len());
-        let word = |i: usize| self.chars[i].is_alphanumeric();
+        let cuts = letters(&self.chars);
+        // a sign belongs to its letter's word: the virama in "বন্ধু" is no letter itself
+        let word = |i: usize| self.chars[cuts.iter().copied().rfind(|c| *c <= i).unwrap_or(0)].is_alphanumeric();
         match m {
-            Move::Left => c.saturating_sub(1),
-            Move::Right => (c + 1).min(n),
+            Move::Left => cuts.iter().copied().rfind(|x| *x < c).unwrap_or(0),
+            Move::Right => cuts.iter().copied().find(|x| *x > c).unwrap_or(n),
             Move::Home => 0,
             Move::End => n,
             Move::WordLeft => {
@@ -187,8 +212,15 @@ impl Field {
 
     /// The caret position nearest to `x`.
     fn at(&self, x: f32) -> usize {
-        let i = self.edges.windows(2).take_while(|e| x >= (e[0] + e[1]) / 2.0).count();
-        (self.first + i).min(self.chars.len())
+        let mut best = (f32::MAX, self.first);
+        for c in letters(&self.chars) {
+            let Some(e) = c.checked_sub(self.first).and_then(|i| self.edges.get(i)) else { continue };
+            // halfway goes to the right
+            if (e - x).abs() <= best.0 {
+                best = ((e - x).abs(), c);
+            }
+        }
+        best.1.min(self.chars.len())
     }
 
     /// The left button went down at `x`.
@@ -207,13 +239,15 @@ impl Field {
                 self.selecting = true;
             }
             2 => {
-                let kind = |c: char| c.is_alphanumeric();
+                let cuts = letters(&self.chars);
+                let kind = |i: usize| self.chars[cuts.iter().copied().rfind(|c| *c <= i).unwrap_or(0)].is_alphanumeric();
                 let len = self.chars.len();
                 if len > 0 {
                     let i = self.at(x).min(len - 1);
-                    let k = kind(self.chars[i]);
-                    self.anchor = (0..i).rev().take_while(|j| kind(self.chars[*j]) == k).last().unwrap_or(i);
-                    self.caret = (i..len).take_while(|j| kind(self.chars[*j]) == k).last().unwrap_or(i) + 1;
+                    let k = kind(i);
+                    let a = (0..i).rev().take_while(|j| kind(*j) == k).last().unwrap_or(i);
+                    let b = (i..len).take_while(|j| kind(*j) == k).last().unwrap_or(i) + 1;
+                    (self.anchor, self.caret) = (a, b);
                 }
             }
             _ => self.select_all(),
@@ -504,6 +538,30 @@ mod tests {
         assert_eq!((f.text().as_str(), f.name().as_str()), ("ne ", "ne"));
         f.select_all();
         assert_eq!(f.selected().as_deref(), Some("ne "));
+    }
+
+    #[test]
+    fn moves_by_whole_letters() {
+        // আমি: the vowel sign belongs to ম
+        let mut f = Field::new("আমি", 200);
+        f.go(Move::End, false);
+        f.go(Move::Left, false);
+        assert_eq!(f.caret, 1);
+        f.go(Move::End, false);
+        f.delete(Move::Left);
+        assert_eq!(f.text(), "আম", "Backspace takes the sign only");
+        // "ok" + a thumb with a skin tone + a heart drawn as emoji
+        let mut f = Field::new("ok👍🏽❤\u{FE0F}", 200);
+        f.go(Move::End, false);
+        f.delete(Move::Left);
+        assert_eq!(f.text(), "ok👍🏽");
+        f.delete(Move::Left);
+        assert_eq!(f.text(), "ok");
+        // বন্ধু is one word, though its virama is no letter
+        let mut f = Field::new("a বন্ধু", 200);
+        f.go(Move::End, false);
+        f.go(Move::WordLeft, false);
+        assert_eq!(f.caret, 2);
     }
 
     #[test]

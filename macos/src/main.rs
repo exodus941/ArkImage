@@ -31,6 +31,8 @@ mod master;
 mod picker;
 mod psd_fast;
 mod rename;
+#[cfg(target_os = "macos")]
+mod coretext;
 mod render;
 mod res2d;
 mod reveal;

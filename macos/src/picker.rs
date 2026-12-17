@@ -458,7 +458,7 @@ impl Picker {
                 let maxw = g.cw - 16.0 * sf;
                 if t.width(&name, px) > maxw {
                     while t.width(&format!("{name}…"), px) > maxw && name.chars().count() > 1 {
-                        name.pop();
+                        crate::text::pop_letter(&mut name);
                     }
                     name.push('…');
                 }
