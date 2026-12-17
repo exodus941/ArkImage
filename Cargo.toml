@@ -1,6 +1,6 @@
-﻿[package]
+[package]
 name = "arkimage"
-version = "1.5.3"
+version = "1.5.7"
 edition = "2021"
 description = "Fast, lightweight, multi-instance image viewer"
 license = "MIT"
@@ -34,6 +34,8 @@ sha2 = "0.10"
 zstd = "0.13"
 pollster = "0.4"
 png = "0.18"
+# whole letters (a base with its marks) for the caret and for shortening names
+unicode-segmentation = "1"
 mozjpeg = "0.10"
 
 # HEIC/HEIF. Windows: libheif linked statically from vcpkg (see .cargo/config.toml). Linux: system libheif.
@@ -58,6 +60,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 [target."cfg(windows)".dependencies]
 mslnk = "0.1"
 winreg = "0.55"
+# the system's text engine for joined scripts and emoji (src/dwrite.rs); wgpu already uses
+# this version
+windows = { version = "0.62", default-features = false, features = ["std", "Win32_Foundation", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
+windows-numerics = "0.3"
 
 [profile.release]
 opt-level = 3

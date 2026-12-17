@@ -163,6 +163,9 @@ pub struct Picker {
     /// Thumbnails, with the frame they were last drawn on (for eviction).
     pub thumbs: HashMap<Entry, (Arc<RgbaImage>, u64)>,
     pub failed: HashSet<Entry>,
+    /// The folder and its time when the grid last opened: written to since, the thumbnails
+    /// come from the disk cache again, which knows each file by its size and time.
+    pub dir_time: Option<(std::path::PathBuf, std::time::SystemTime)>,
     frame: u64,
     /// Thumbnail size the cache holds; a change of scale factor clears it.
     size: u32,
@@ -458,7 +461,7 @@ impl Picker {
                 let maxw = g.cw - 16.0 * sf;
                 if t.width(&name, px) > maxw {
                     while t.width(&format!("{name}…"), px) > maxw && name.chars().count() > 1 {
-                        name.pop();
+                        crate::text::pop_letter(&mut name);
                     }
                     name.push('…');
                 }

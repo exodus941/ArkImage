@@ -113,7 +113,7 @@ fn upd_status(c: &mut Canvas, t: &mut Text, x: f32, top: f32, sf: f32, u: &Upd, 
         lines.truncate(STATUS_LINES);
         let last = lines.last_mut().unwrap();
         while !last.is_empty() && u::width(t, Face::Regular, &format!("{last}…"), body.0) > room {
-            last.pop();
+            crate::text::pop_letter(last);
         }
         *last = format!("{}…", last.trim_end());
     }
@@ -145,7 +145,7 @@ fn wrap(t: &mut Text, s: &str, px: f32, room: f32) -> Vec<String> {
             for ch in rest.chars() {
                 head.push(ch);
                 if !fits(t, &head) {
-                    head.pop();
+                    crate::text::pop_letter(&mut head);
                     break;
                 }
             }
@@ -204,8 +204,9 @@ fn panel_rect(cw: f32, ch: f32, sf: f32) -> (f32, f32, f32, f32) {
     (x, y, cw - x - FRAME * sf, ch - 2.0 * FRAME * sf)
 }
 
-/// With Mica: frame pixels still showing the plain frame colour become FRAME_A
-/// translucent (premultiplied), so Mica shows through them; everything drawn is opaque.
+/// With Mica: every frame pixel (outside the panel's rounded shape) becomes the frame at
+/// FRAME_A over the glass (premultiplied), with what was drawn on it added; the panel stays
+/// opaque, its edge pixels blended by coverage.
 pub(super) fn see_through(c: &mut Canvas, sf: f32) {
     let (px, py, pw, ph) = panel_rect(c.w as f32, c.h as f32, sf);
     let r = PANEL_R * sf;
@@ -222,7 +223,7 @@ pub(super) fn see_through(c: &mut Canvas, sf: f32) {
             }
             // the frame at FRAME_A over the glass, plus what was drawn on it, added. Why:
             // only exact NO_MICA pixels turned see-through, so the selected row's
-            // screen-blended strip and a hovered row showed as opaque grey boxes (Mac 1.5.0)
+            // screen-blended strip and a hovered row showed as opaque grey boxes on the Mac
             let m = |sh: u32| {
                 let (v, n) = ((rgb >> sh & 0xFF) as i32, (NO_MICA >> sh & 0xFF) as i32);
                 let over = (n * FRAME_A as i32 / 255 + v - n).clamp(0, 255) as f32;
@@ -289,7 +290,7 @@ pub(super) fn dropdown(c: &mut Canvas, t: &mut Text, cfg: &Config, dr: &mut supe
         let mut s = opts[i].clone();
         if u::width(t, Face::Regular, &s, body.0) > room {
             while s.chars().count() > 2 && u::width(t, Face::Regular, &format!("{s}…"), body.0) > room {
-                s.pop();
+                crate::text::pop_letter(&mut s);
             }
             s.push('…');
         }
@@ -413,7 +414,7 @@ fn combo(c: &mut Canvas, t: &mut Text, x: f32, mid: f32, w: f32, sf: f32, label:
     let mut s = label.to_string();
     let cut = u::width(t, Face::Regular, &s, d(BODY.0)) > room;
     while u::width(t, Face::Regular, &format!("{s}…"), d(BODY.0)) > room && s.chars().count() > 2 && cut {
-        s.pop();
+        crate::text::pop_letter(&mut s);
     }
     if cut {
         s.push('…');
@@ -606,7 +607,7 @@ fn preset_editor(c: &mut Canvas, t: &mut Text, cfg: &Config, st: &DrawState, sf:
     let mut cap = cap.to_string();
     if u::width(t, Face::Regular, &cap, small.0) > room {
         while cap.chars().count() > 2 && u::width(t, Face::Regular, &format!("{cap}…"), small.0) > room {
-            cap.pop();
+            crate::text::pop_letter(&mut cap);
         }
         cap.push('…');
     }
@@ -705,7 +706,7 @@ fn preset_editor(c: &mut Canvas, t: &mut Text, cfg: &Config, st: &DrawState, sf:
                 let mut s = name.clone();
                 if !renaming && u::width(t, Face::Regular, &s, body.0) > room {
                     while s.chars().count() > 2 && u::width(t, Face::Regular, &format!("{s}…"), body.0) > room {
-                        s.pop();
+                        crate::text::pop_letter(&mut s);
                     }
                     s.push('…');
                 }

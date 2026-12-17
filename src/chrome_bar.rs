@@ -42,7 +42,7 @@ const TIP_KEY: u32 = 0x9A9A9A;
 /// Keyboard shortcut shown after a button's tooltip, as the menu labels it; "" for none.
 fn tip_key(id: &str) -> &'static str {
     match id {
-        "bar_open" => "F2",
+        "bar_open" => "Ctrl+O",
         "bar_grid" => "Enter",
         "tb_exif" => "Tab",
         "tb_full" => "F11",

@@ -376,6 +376,10 @@ fn poll_only(only: Option<&Path>) -> bool {
         sort_items(&mut items, sort, desc);
         let new: Vec<Entry> = items.into_iter().map(|i| i.entry).collect();
         if new == *held || new.is_empty() {
+            if !new.is_empty() {
+                SAME_NAMES.lock().unwrap().push(dir);
+                any = true;
+            }
             continue;
         }
         let l = Arc::new(new);
@@ -424,6 +428,14 @@ pub fn release_polled() {
 
 static LISTS: Mutex<Option<HashMap<PathBuf, Arc<Mutex<Slot>>>>> = Mutex::new(None);
 static CHANGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Folders written to since the last poll whose names are the same: files may have traded
+/// names (a batch renamer, done between two polls).
+static SAME_NAMES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The folders of `SAME_NAMES` since the last call.
+pub fn same_names() -> Vec<PathBuf> {
+    std::mem::take(&mut *SAME_NAMES.lock().unwrap())
+}
 
 fn build_pos(l: &[Entry]) -> PosMap {
     l.iter().cloned().enumerate().map(|(i, e)| (e, i)).collect()
@@ -442,14 +454,18 @@ fn slot(dir: &Path) -> Arc<Mutex<Slot>> {
 /// The folder's list in this sort order. `fresh` reads the folder even when a list is
 /// held (a window opening an image, a file gone); otherwise a held list is used as is.
 /// Windows asking at the same moment share one read.
-fn list_dir_shared(dir: &Path, sort: u8, desc: bool, fresh: bool) -> io::Result<Arc<Vec<Entry>>> {
+/// `want`: the file this window shows. A list read while this one waited serves only if it
+/// holds that file: a read begun before a rename lacks the new name, and the image then
+/// jumped to place 1.
+fn list_dir_shared(dir: &Path, sort: u8, desc: bool, fresh: bool, want: Option<&Path>) -> io::Result<Arc<Vec<Entry>>> {
     let slot = slot(dir);
     let seen = slot.try_lock().map(|s| s.gen).ok();
     let mut s = slot.lock().unwrap();
     let held = s.list.upgrade().filter(|_| s.sort == (sort, desc));
     if let Some(l) = &held {
         // not asked to re-read, or another window read it while this one waited
-        if !fresh || seen != Some(s.gen) {
+        let has = || want.is_none_or(|w| l.iter().any(|e| matches!(e, Entry::File(p) if same_name(p, w))));
+        if !fresh || (seen != Some(s.gen) && has()) {
             crate::trace("list shared");
             return Ok(l.clone());
         }
@@ -547,7 +563,7 @@ pub fn open_fresh(path: &Path, sort: u8, desc: bool) -> io::Result<Playlist> {
 fn open_list(path: &Path, sort: u8, desc: bool, fresh: bool) -> io::Result<Playlist> {
     let path = std::path::absolute(path)?;
     if path.is_dir() {
-        let entries = list_dir_shared(&path, sort, desc, fresh)?;
+        let entries = list_dir_shared(&path, sort, desc, fresh, None)?;
         return Ok(Playlist { container: path, entries, rev: false, index: 0 });
     }
     if is_archive(&path) {
@@ -558,7 +574,7 @@ fn open_list(path: &Path, sort: u8, desc: bool, fresh: bool) -> io::Result<Playl
         return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
     }
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    let mut entries = list_dir_shared(&dir, sort, desc, fresh).unwrap_or_default();
+    let mut entries = list_dir_shared(&dir, sort, desc, fresh, Some(&path)).unwrap_or_default();
     let index = match entries
         .iter()
         .position(|e| matches!(e, Entry::File(p) if same_name(p, &path)))

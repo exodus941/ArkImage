@@ -198,7 +198,7 @@ fn draw_top(c: &mut Canvas, mut t: Option<&mut Text>, s: &State, hits: &mut Vec<
             let max_w = w - 2.0 * 80.0 * sf;
             let mut title = s.title.to_string();
             while t.width(&title, px) > max_w && title.chars().count() > 4 {
-                title.pop();
+                crate::text::pop_letter(&mut title);
             }
             let tw = t.width(&title, px);
             text_mid(c, t, ((w - tw) / 2.0).round(), th / 2.0, &title, px, 0xDCDCDC);
@@ -241,7 +241,7 @@ fn draw_top(c: &mut Canvas, mut t: Option<&mut Text>, s: &State, hits: &mut Vec<
         let max_w = cx0 - bw * 3.0 - 48.0 * sf;
         let mut title = s.title.to_string();
         while t.width(&title, px) > max_w && title.chars().count() > 4 {
-            title.pop();
+            crate::text::pop_letter(&mut title);
         }
         text_mid(c, t, 32.0 * sf, th / 2.0, &title, px, 0xFFFFFF);
     }

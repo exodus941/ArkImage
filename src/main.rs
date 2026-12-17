@@ -16,6 +16,8 @@ mod config;
 mod decode;
 mod delta;
 mod dialog;
+#[cfg(windows)]
+mod dwrite;
 mod events;
 mod filters;
 mod heic;

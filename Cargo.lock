@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "arkimage"
-version = "1.5.3"
+version = "1.5.7"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -191,9 +191,12 @@ dependencies = [
  "sha2 0.10.9",
  "softbuffer",
  "trash",
+ "unicode-segmentation",
  "unrar",
  "ureq",
  "wgpu",
+ "windows",
+ "windows-numerics",
  "winit",
  "winreg",
  "winresource",

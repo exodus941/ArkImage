@@ -294,13 +294,15 @@ fn fit_middle(t: &mut Text, face: Face, s: &str, px: f32, max: f32) -> String {
     if width(t, face, s, px) <= max {
         return s.to_string();
     }
-    let chars: Vec<char> = s.chars().collect();
+    // whole letters: a cut inside one left a vowel sign on its own
+    use unicode_segmentation::UnicodeSegmentation;
+    let chars: Vec<&str> = s.graphemes(true).collect();
     let (mut lo, mut hi) = (0usize, chars.len());
     // largest k such that keeping k chars (split front/back) fits
     while lo < hi {
         let k = (lo + hi + 1) / 2;
-        let front: String = chars[..k / 2 + k % 2].iter().collect();
-        let back: String = chars[chars.len() - k / 2..].iter().collect();
+        let front: String = chars[..k / 2 + k % 2].concat();
+        let back: String = chars[chars.len() - k / 2..].concat();
         if width(t, face, &format!("{front}…{back}"), px) <= max {
             lo = k;
         } else {
@@ -308,8 +310,8 @@ fn fit_middle(t: &mut Text, face: Face, s: &str, px: f32, max: f32) -> String {
         }
     }
     let k = lo;
-    let front: String = chars[..k / 2 + k % 2].iter().collect();
-    let back: String = chars[chars.len() - k / 2..].iter().collect();
+    let front: String = chars[..k / 2 + k % 2].concat();
+    let back: String = chars[chars.len() - k / 2..].concat();
     format!("{front}…{back}")
 }
 
@@ -360,7 +362,7 @@ pub fn info_card(c: &mut Canvas, t: &mut Text, x: f32, y: f32, sf: f32, title: &
 
 /// The empty state's three actions: hit id, icon, label, hotkey.
 pub const EMPTY_ACTIONS: [(&str, Icon, &str, &str); 3] = [
-    ("empty_file", Icon::FileText, "Open a file", "F2"),
+    ("empty_file", Icon::FileText, "Open a file", "Ctrl+O"),
     ("empty_folder", Icon::FolderOpen, "Open a folder", "F"),
     ("empty_help", Icon::Keyboard, "Show hotkeys", "F1"),
 ];
@@ -399,12 +401,13 @@ pub fn empty_card(c: &mut Canvas, t: &mut Text, cw: f32, ch: f32, sf: f32, hover
         crate::icons::draw(c, *icon, x0 + isz / 2.0, mid, isz, col);
         line(c, t, Face::Regular, x0 + isz + d(8.0), lt, label, (d(BODY.0), d(BODY.1)), col);
         // key chip: 24 px tall, centred in the row
+        let key = crate::app::key_names(key);
         let kpx = d(LABEL.0);
-        let kw = width(t, Face::Mono, key, kpx) + d(16.0);
+        let kw = width(t, Face::Mono, &key, kpx) + d(16.0);
         let kx = x0 + inner - kw;
         let ky = top + d((row - 24.0) / 2.0);
         c.fill_rrect(kx, ky, kw, d(24.0), d(4.0), LINE, 1.0);
-        line(c, t, Face::Mono, kx + d(8.0), ky + d(4.0), key, (kpx, d(LABEL.1)), SLATE200);
+        line(c, t, Face::Mono, kx + d(8.0), ky + d(4.0), &key, (kpx, d(LABEL.1)), SLATE200);
         rects.push((rx, top, rx + rw, top + d(row)));
         top += d(row + gap);
     }
@@ -528,7 +531,18 @@ fn text_field(c: &mut Canvas, t: &mut Text, sf: f32, f: &mut Field, (x, y, w): (
     let (sa, sb) = if pre.is_empty() { f.sel() } else { (0, 0) };
     let x0 = x + d(8.0);
     let room = w - d(16.0);
-    let ws: Vec<f32> = chars.iter().map(|ch| width(t, Face::Regular, &ch.to_string(), px)).collect();
+    let edges = |t: &mut Text, c: &[char]| {
+        let prev = t.face(Face::Regular);
+        let e = t.edges(&c.iter().collect::<String>(), px);
+        t.face(prev);
+        e
+    };
+    let mut ws: Vec<f32> = edges(t, &chars).windows(2).map(|e| (e[1] - e[0]).abs()).collect();
+    // where the direction turns, the jump from one side to the other is no width
+    let (sum, real) = (ws.iter().sum::<f32>(), width(t, Face::Regular, &chars.iter().collect::<String>(), px));
+    if sum > real + 0.5 {
+        ws.iter_mut().for_each(|w| *w *= real / sum);
+    }
     // scroll by whole characters: back to the caret, on until it fits, and no further
     // than the end of the text needs
     let span = |a: usize, b: usize| ws[a..b].iter().sum::<f32>();
@@ -539,29 +553,45 @@ fn text_field(c: &mut Canvas, t: &mut Text, sf: f32, f: &mut Field, (x, y, w): (
     while f.first > 0 && span(f.first - 1, chars.len()) <= room {
         f.first -= 1;
     }
-    let mut edges = vec![x0];
-    for cw in &ws[f.first..] {
-        let next = edges[edges.len() - 1] + cw;
-        if next > x0 + room + 0.5 {
-            break;
-        }
-        edges.push(next);
+    // cut only between whole letters
+    let cuts = crate::rename::letters(&chars);
+    f.first = cuts.iter().copied().rfind(|c| *c <= f.first).unwrap_or(0);
+    let mut last = f.first;
+    let mut wide = 0.0;
+    while last < chars.len() && wide + ws[last] <= room + 0.5 {
+        wide += ws[last];
+        last += 1;
     }
-    let last = f.first + edges.len() - 1;
+    last = cuts.iter().copied().rfind(|c| *c <= last).unwrap_or(last).max(f.first);
+    let edges: Vec<f32> = edges(t, &chars[f.first..last]).into_iter().map(|e| x0 + e).collect();
     let at = |i: usize| edges[i.clamp(f.first, last) - f.first];
     let mid = y + h / 2.0;
-    if sa < sb && at(sb) > at(sa) {
-        c.fill_rrect(at(sa), mid - d(10.0), at(sb) - at(sa), d(20.0), d(2.0), ACCENT_FILL, 1.0);
+    // right-to-left text runs from its right side
+    let (mut l, mut r) = (at(sa).min(at(sb)), at(sa).max(at(sb)));
+    // mixed directions ("مرحبا 12"): the ends are not the outer places. All of it selected
+    // showed only the number marked
+    if sa <= f.first && sb >= last {
+        (l, r) = (x0, x0 + width(t, Face::Regular, &chars[f.first..last].iter().collect::<String>(), px));
+    } else if sa < sb {
+        for i in sa.clamp(f.first, last)..=sb.clamp(f.first, last) {
+            (l, r) = (l.min(at(i)), r.max(at(i)));
+        }
+    }
+    if sa < sb && r > l {
+        c.fill_rrect(l, mid - d(10.0), r - l, d(20.0), d(2.0), ACCENT_FILL, 1.0);
     }
     let s: String = chars[f.first..last].iter().collect();
     line(c, t, Face::Regular, x0, y + d(6.0), &s, (px, lh), SLATE100);
     if !pre.is_empty() {
-        let (a, b) = (at(f.caret), at(caret));
+        let (a, b) = (at(f.caret).min(at(caret)), at(f.caret).max(at(caret)));
         c.rect_alpha(a as i32, (mid + d(9.0)) as i32, (b - a) as i32, sf.max(1.0) as i32, SLATE400, 255);
     }
     if f.caret_on() {
         c.rect_alpha(at(caret).round() as i32, (mid - d(8.0)) as i32, sf.max(1.0) as i32, d(16.0) as i32, SLATE100, 255);
     }
+    // composing replaces the selected text, so it starts where that starts
+    let from = if sa < sb { sa } else { f.caret };
+    f.caret_x = edges[from.clamp(f.first, last) - f.first];
     f.edges = edges;
 }
 
