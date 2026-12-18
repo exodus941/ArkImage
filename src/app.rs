@@ -796,6 +796,9 @@ pub struct App {
     mods: ModifiersState,
     cursor: (f64, f64),
     drag: Option<((f64, f64), (f64, f64), bool)>,
+    /// The left button went down while the cursor was outside the window as far as the app
+    /// knew: `drag` starts at a stale point, and the first move puts it where the cursor is.
+    drag_stale: bool,
     /// The left drag draws a zoom rectangle instead of panning (ACDSee style): always
     /// with the right button held, and without it when the image fits the window.
     drag_rect: bool,
@@ -1184,6 +1187,7 @@ impl App {
             hits: Vec::new(),
             hover: None,
             cursor_in: false,
+            drag_stale: false,
             slider_drag: false,
             anim_drag: false,
             gone_at: Instant::now() + GONE_EVERY,
@@ -6617,6 +6621,15 @@ impl App {
                     self.request_redraw();
                 }
                 self.on_cursor_moved();
+                // the first move after a click from outside: the drag starts here
+                if std::mem::take(&mut self.drag_stale) {
+                    if let Some((_, sp, _)) = self.drag {
+                        self.drag = Some(((position.x, position.y), sp, false));
+                    }
+                    if let Some((t, _)) = self.last_click {
+                        self.last_click = Some((t, (position.x, position.y)));
+                    }
+                }
                 if self.slider_drag {
                     self.slider_seek();
                     return;
@@ -6755,6 +6768,10 @@ impl App {
                     }
                     self.last_click = Some((now, self.cursor));
                     self.drag = Some((self.cursor, (self.view.pan_x, self.view.pan_y), false));
+                    // covered by another window, this one heard no moves: `cursor` is where the
+                    // pointer left. A click there drew a zoom box from that old point to the new
+                    // one, and the image zoomed in on a click that never moved
+                    self.drag_stale = !self.cursor_in;
                     // pan when the image is bigger than the window, unless the right button is held
                     let pannable = self.layout.is_some_and(|l| l.sw > l.ww + 0.5 || l.sh > l.wh + 0.5);
                     self.drag_rect = self.right_down || !pannable;
