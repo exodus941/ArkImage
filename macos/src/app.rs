@@ -419,9 +419,9 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+I  Ctrl+G", "Negative / gamma"),
     ("Tab  Shift+Tab", "Info / file name"),
     ("Ctrl+Shift+C", "Copy info"),
-    ("F2  Ctrl+O  F  F4", "Open file / open folder / close"),
+    ("Ctrl+O  F  F4", "Open file / open folder / close"),
     ("Ctrl+Enter", "Show in folder"),
-    ("Del", "Delete"),
+    ("F2  R  Del", "Rename / delete"),
     ("\\  Shift+\\  Ctrl+\\", "Copy to photo folder 1 / 2, move to 1"),
     ("Ctrl+C  Ctrl+E", "Copy image / open in editor"),
     ("Alt+Enter  F11  Middle click", "Full screen"),
@@ -619,6 +619,9 @@ pub struct App {
     stripped: bool,
     /// Opened on another monitor than the window in front: shown without taking the focus.
     opens_quietly: bool,
+    /// The left button went down while the cursor was outside the window as far as the app
+    /// knew: `drag` starts at a stale point, and the first move puts it where the cursor is.
+    drag_stale: bool,
     /// When the covered check last ran (macOS polls it).
     occ_checked: Instant,
     /// This frame's image placement for the GPU: (ox, oy, z, smooth), slide shift of the
@@ -972,6 +975,7 @@ impl App {
             occluded: false,
             stripped: false,
             opens_quietly: false,
+            drag_stale: false,
             occ_checked: Instant::now(),
             gpu_img: None,
             gpu_hq: None,
@@ -2126,6 +2130,11 @@ impl App {
         let Some(e) = self.cur_entry() else { return };
         let p = e.fs_path().to_path_buf();
         if let Some(s) = crate::rename::Seen::of(&p) {
+            // another file has the name now, and the one on screen lives on under another:
+            // two files traded names between two checks
+            if self.seen.as_ref().is_some_and(|o| o.path == p && !o.same_file(&s)) && self.follow_rename(&e) {
+                return;
+            }
             self.seen = Some(s);
             return;
         }
@@ -3943,7 +3952,9 @@ impl App {
             K::Enter | K::NumpadEnter if p => self.reveal(),
             K::Enter | K::NumpadEnter => self.open_picker(),
             K::F11 => self.toggle_fullscreen(),
-            K::F2 => self.open_dialog(),
+            // Explorer's own key for it; Open keeps Cmd+O
+            K::F2 => self.rename_begin(),
+            K::KeyR if !p && !alt => self.rename_begin(),
             K::KeyO if p => self.open_dialog(),
             // Ctrl/Cmd+Shift: Cmd+F (find), Cmd+M (minimize) and Cmd+A (select all) mean
             // other things on macOS, so these three take Shift on both platforms.
@@ -4324,7 +4335,7 @@ impl App {
                 })
                 .collect(),
             _ => vec![
-                I("open".into(), "Open".into(), "F2", true),
+                I("open".into(), "Open".into(), "Ctrl+O", true),
                 I("open_folder".into(), "Open Folder".into(), "F", true),
                 I("pageselect".into(), "Select Image".into(), "Enter", has),
                 I("reveal".into(), if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Windows Explorer" }.into(), "Ctrl+Enter", has),
@@ -4391,7 +4402,7 @@ impl App {
                 C("info".into(), "File/EXIF Information".into(), "Tab", self.show_info),
                 C("name".into(), "File Name".into(), "Shift+Tab", self.show_name),
                 I("copyinfo".into(), "Copy File Information".into(), "Ctrl+Shift+C", has),
-                I("rename".into(), "Rename".into(), "", has),
+                I("rename".into(), "Rename".into(), "F2", has),
                 I("delete".into(), "Delete".into(), "Del", has),
                 Sub("Copy to".into(), {
                     let mut v = vec![
@@ -5698,6 +5709,12 @@ impl App {
             return;
         }
         crate::trace("picker open");
+        let now = self.playlist.as_ref().and_then(|pl| Some((pl.container.clone(), std::fs::metadata(&pl.container).ok()?.modified().ok()?)));
+        if now != self.picker.dir_time {
+            self.picker.thumbs.clear();
+            self.picker.failed.clear();
+            self.picker.dir_time = now;
+        }
         self.picker.open = true;
         self.picker.sel = self.index();
         self.picker.hover = None;
@@ -6435,6 +6452,15 @@ impl App {
                     self.request_redraw();
                 }
                 self.on_cursor_moved();
+                // the first move after a click from outside: the drag starts here
+                if std::mem::take(&mut self.drag_stale) {
+                    if let Some((_, sp, _)) = self.drag {
+                        self.drag = Some(((position.x, position.y), sp, false));
+                    }
+                    if let Some((t, _)) = self.last_click {
+                        self.last_click = Some((t, (position.x, position.y)));
+                    }
+                }
                 if self.slider_drag {
                     self.slider_seek();
                     return;
@@ -6573,6 +6599,10 @@ impl App {
                     }
                     self.last_click = Some((now, self.cursor));
                     self.drag = Some((self.cursor, (self.view.pan_x, self.view.pan_y), false));
+                    // covered by another window, this one heard no moves: `cursor` is where the
+                    // pointer left. A click there drew a zoom box from that old point to the new
+                    // one, and the image zoomed in on a click that never moved
+                    self.drag_stale = !self.cursor_in;
                     // pan when the image is bigger than the window, unless the right button is held
                     let pannable = self.layout.is_some_and(|l| l.sw > l.ww + 0.5 || l.sh > l.wh + 0.5);
                     self.drag_rect = self.right_down || !pannable;

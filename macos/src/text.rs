@@ -1,12 +1,18 @@
 //! Text drawing. The interface fonts are bundled: Geist for body
 //! text, Figtree for titles, Geist Mono for numbers. System fonts load on the first glyph
-//! the bundled fonts lack; on macOS its text engine draws those (coretext.rs).
+//! the bundled fonts lack; on macOS and Windows the system's text engine draws those
+//! (coretext.rs, dwrite.rs).
 
 use std::collections::HashMap;
 
 use fontdue::{Font, FontSettings, Metrics};
 
 use crate::render::{mix, Canvas};
+
+#[cfg(target_os = "macos")]
+use crate::coretext as engine;
+#[cfg(windows)]
+use crate::dwrite as engine;
 
 /// A bundled typeface and weight.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -67,21 +73,21 @@ pub struct Text {
     /// The face draw() and width() use; set with face().
     cur: Face,
     cache: HashMap<(Face, char, u32), (Metrics, Vec<u8>)>,
-    /// macOS: the bundled faces for its text engine, and the runs it has measured and drawn.
-    #[cfg(target_os = "macos")]
+    /// The bundled faces for the system's text engine, and the runs it has measured and drawn.
+    #[cfg(any(windows, target_os = "macos"))]
     sys: System,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Default)]
 struct System {
-    bases: HashMap<Face, Option<crate::coretext::Base>>,
-    measured: HashMap<(Face, u32, String), std::sync::Arc<crate::coretext::Measure>>,
-    drawn: HashMap<(Face, u32, u32, String), std::sync::Arc<crate::coretext::Picture>>,
+    bases: HashMap<Face, Option<engine::Base>>,
+    measured: HashMap<(Face, u32, String), std::sync::Arc<engine::Measure>>,
+    drawn: HashMap<(Face, u32, u32, String), std::sync::Arc<engine::Picture>>,
 }
 
 /// Runs kept: enough for a full Select Image page and its titles.
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 const RUNS: usize = 1024;
 
 /// A mark that joins the character before it, or a joiner between two.
@@ -92,7 +98,7 @@ fn joins(c: char) -> bool {
 impl Text {
     pub fn load() -> Option<Self> {
         let fonts: Option<Vec<Font>> = BUNDLED.iter().map(|b| Font::from_bytes(*b, FontSettings::default()).ok()).collect();
-        Some(Self { fonts: fonts?, fallback_loaded: false, cur: Face::Regular, cache: HashMap::new(), #[cfg(target_os = "macos")] sys: System::default() })
+        Some(Self { fonts: fonts?, fallback_loaded: false, cur: Face::Regular, cache: HashMap::new(), #[cfg(any(windows, target_os = "macos"))] sys: System::default() })
     }
 
     /// Choose the face for the following draw() and width() calls; returns the previous one.
@@ -141,7 +147,7 @@ impl Text {
     /// `s` cut into runs: true for one the system's text engine draws. A run goes from the
     /// first character the face lacks to the last, over the spaces and signs between them
     /// (Arabic and Hebrew words need their whole line for their order).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn runs<'a>(&self, s: &'a str) -> Vec<(bool, &'a str)> {
         let font = &self.fonts[self.cur as usize];
         let foreign = |c: char| joins(c) || (!c.is_control() && font.lookup_glyph_index(c) == 0);
@@ -181,19 +187,19 @@ impl Text {
         out
     }
 
-    #[cfg(target_os = "macos")]
-    fn base(&mut self) -> Option<&crate::coretext::Base> {
+    #[cfg(any(windows, target_os = "macos"))]
+    fn base(&mut self) -> Option<&engine::Base> {
         let f = self.cur;
-        self.sys.bases.entry(f).or_insert_with(|| crate::coretext::Base::new(BUNDLED[f as usize])).as_ref()
+        self.sys.bases.entry(f).or_insert_with(|| engine::Base::new(BUNDLED[f as usize])).as_ref()
     }
 
-    #[cfg(target_os = "macos")]
-    fn measure(&mut self, s: &str, px: f32) -> Option<std::sync::Arc<crate::coretext::Measure>> {
+    #[cfg(any(windows, target_os = "macos"))]
+    fn measure(&mut self, s: &str, px: f32) -> Option<std::sync::Arc<engine::Measure>> {
         let key = (self.cur, (px * 10.0) as u32, s.to_string());
         if let Some(m) = self.sys.measured.get(&key) {
             return Some(m.clone());
         }
-        let m = std::sync::Arc::new(crate::coretext::measure(self.base()?, s, px)?);
+        let m = std::sync::Arc::new(engine::measure(self.base()?, s, px)?);
         if self.sys.measured.len() >= RUNS * 4 {
             self.sys.measured.clear();
         }
@@ -201,13 +207,13 @@ impl Text {
         Some(m)
     }
 
-    #[cfg(target_os = "macos")]
-    fn picture(&mut self, s: &str, px: f32, color: u32) -> Option<std::sync::Arc<crate::coretext::Picture>> {
+    #[cfg(any(windows, target_os = "macos"))]
+    fn picture(&mut self, s: &str, px: f32, color: u32) -> Option<std::sync::Arc<engine::Picture>> {
         let key = (self.cur, (px * 10.0) as u32, color, s.to_string());
         if let Some(p) = self.sys.drawn.get(&key) {
             return Some(p.clone());
         }
-        let p = std::sync::Arc::new(crate::coretext::picture(self.base()?, s, px, color)?);
+        let p = std::sync::Arc::new(engine::picture(self.base()?, s, px, color)?);
         if self.sys.drawn.len() >= RUNS {
             self.sys.drawn.clear();
         }
@@ -220,7 +226,7 @@ impl Text {
     }
 
     pub fn width(&mut self, s: &str, px: f32) -> f32 {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let mut w = 0.0;
             for (sys, r) in self.runs(s) {
@@ -231,7 +237,7 @@ impl Text {
             }
             w
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         self.plain_width(s, px)
     }
 
@@ -240,12 +246,12 @@ impl Text {
     pub fn edges(&mut self, s: &str, px: f32) -> Vec<f32> {
         let mut out = vec![0.0f32];
         let mut x = 0.0;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let runs = self.runs(s);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let runs = vec![(false, s)];
         for (_sys, r) in runs {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             if let Some(m) = _sys.then(|| self.measure(r, px)).flatten() {
                 // right to left: the place before its first character is its right side
                 if let Some(l) = out.last_mut().filter(|_| m.edges[0] > 0.0) {
@@ -265,7 +271,7 @@ impl Text {
 
     /// Draw `s` with its baseline at `base`.
     pub fn draw_base(&mut self, c: &mut Canvas, x: f32, base: f32, s: &str, px: f32, color: u32) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let mut pen = x;
             for (sys, r) in self.runs(s) {
@@ -294,7 +300,7 @@ impl Text {
                 pen += m.width;
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         self.draw_plain(c, x, base, s, px, color);
     }
 
@@ -369,9 +375,47 @@ mod tests {
         assert_eq!(s, "");
     }
 
+    /// The system's picture of a run: ink inside its place, marks joined, emoji in colour.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn the_systems_pictures() {
+        let mut t = Text::load().unwrap();
+        // (pixels changed, pixels with colour, columns with ink) on black, white text
+        let mut ink = |s: &str, px: f32| {
+            let (w, h) = (600usize, 100usize);
+            let mut buf = vec![0u32; w * h];
+            let mut c = Canvas { buf: &mut buf, w, h };
+            t.draw_base(&mut c, 20.0, 60.0, s, px, 0xFFFFFF);
+            let adv = t.width(s, px);
+            let on: Vec<usize> = (0..w * h).filter(|i| buf[*i] & 0xFF_FFFF != 0).collect();
+            let col = on.iter().filter(|i| { let p = buf[**i]; (p >> 16 & 0xFF) != (p & 0xFF) }).count();
+            let (x0, x1) = (on.iter().map(|i| i % w).min().unwrap_or(0) as f32, on.iter().map(|i| i % w).max().unwrap_or(0) as f32);
+            let (y0, y1) = (on.iter().map(|i| i / w).min().unwrap_or(0), on.iter().map(|i| i / w).max().unwrap_or(0));
+            assert!(on.is_empty() || (x0 >= 14.0 && x1 <= 26.0 + adv), "{s}: ink {x0}..{x1}, width {adv}");
+            assert!(on.is_empty() || (y0 > 5 && y1 < 95 && y0 < 60), "{s}: rows {y0}..{y1}");
+            (on.len(), col, buf)
+        };
+        for s in ["আমি বাংলায়", "हिन्दी", "مرحبا", "ภาษาไทย", "한글", "日本語", "cafe\u{301}"] {
+            let (n, col, _) = ink(s, 28.0);
+            assert!(n > 60, "{s}: {n} pixels");
+            assert_eq!(col, 0, "{s}: white text has a colour");
+        }
+        let (n, col, _) = ink("😀❤\u{FE0F}", 28.0);
+        assert!(col * 2 > n, "emoji: {col} of {n} pixels have colour");
+        // the sign of মি stands left of its letter: the two together are not the two apart
+        let (_, _, joined) = ink("মি", 28.0);
+        let (_, _, apart) = ink("ম", 28.0);
+        assert!(joined != apart);
+        // plain text is drawn as ever, whatever stands beside it
+        let (_, _, plain) = ink("ab", 28.0);
+        let (_, _, beside) = ink("abক", 28.0);
+        let first = |b: &[u32]| (0..100).flat_map(|y| b[y * 600..y * 600 + 48].to_vec()).collect::<Vec<u32>>();
+        assert!(first(&plain) == first(&beside));
+    }
+
     /// Joined scripts go to the system's text engine, and only they: the places for the
     /// caret are one more than the characters, and plain text is drawn as ever.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn joined_scripts_go_to_the_system() {
         let mut t = Text::load().unwrap();

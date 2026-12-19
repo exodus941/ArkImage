@@ -453,11 +453,51 @@ impl Seen {
         self.size == o.size && self.mtime == o.mtime
     }
 
+    /// Ask the drive for the file by its number: its path now, if it is still in its folder
+    /// under another name. None too where a drive can't (exFAT, some network shares).
+    #[cfg(windows)]
+    fn by_number(&self) -> Option<PathBuf> {
+        use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle, io::FromRawHandle};
+        type Handle = *mut std::ffi::c_void;
+        // FILE_ID_DESCRIPTOR, type 0: the 64-bit number, in a 16-byte union
+        #[repr(C)]
+        struct Id {
+            size: u32,
+            kind: u32,
+            id: [u64; 2],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenFileById(on: Handle, id: *const Id, access: u32, share: u32, sec: Handle, flags: u32) -> Handle;
+            fn GetFinalPathNameByHandleW(h: Handle, p: *mut u16, n: u32, flags: u32) -> u32;
+        }
+        let dir = self.path.parent()?;
+        // FILE_FLAG_BACKUP_SEMANTICS opens a folder: any handle names the drive
+        let on = fs::OpenOptions::new().access_mode(0).share_mode(7).custom_flags(0x0200_0000).open(dir).ok()?;
+        let id = Id { size: std::mem::size_of::<Id>() as u32, kind: 0, id: [self.id?.1, 0] };
+        let h = unsafe { OpenFileById(on.as_raw_handle() as _, &id, 0, 7, std::ptr::null_mut(), 0) };
+        if h.is_null() || h as isize == -1 {
+            return None;
+        }
+        let f = unsafe { fs::File::from_raw_handle(h as _) };
+        let mut buf = vec![0u16; 32768];
+        let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle() as _, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        let now = PathBuf::from(std::ffi::OsString::from_wide(buf.get(..n).filter(|b| !b.is_empty())?));
+        // by its name only: the folder may be open through a mapped drive or a junction
+        let p = dir.join(now.file_name()?);
+        (p != self.path && Seen::of(&p).is_some_and(|s| s.same_file(self))).then_some(p)
+    }
+
     /// The same file under another name in its folder, or None. `known` says a path was
     /// in the folder before. A file with this one's number is it. Some drives (exFAT)
     /// renumber a renamed file: there, one new file with its exact size and time is it.
     pub fn renamed(&self, known: impl Fn(&Path) -> bool) -> Option<PathBuf> {
         let kind = |p: &Path| crate::source::is_archive_name(&p.to_string_lossy());
+        // the number first: a file saved and then renamed has another size and time
+        #[cfg(windows)]
+        if let Some(p) = self.by_number().filter(|p| kind(p) == kind(&self.path) && (kind(p) || crate::source::is_image_name(&p.to_string_lossy()))) {
+            return Some(p);
+        }
         let mut same: Vec<PathBuf> = Vec::new();
         #[cfg(unix)]
         let mut numbered: Vec<PathBuf> = Vec::new();
@@ -663,12 +703,34 @@ mod tests {
         fs::remove_dir_all(&out).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn finds_a_file_saved_then_renamed() {
+        // in the home folder: a packaged app's redirected AppData has no lookup by number
+        let d = dirs::home_dir().unwrap().join(format!(".arkimage-test-saved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("a.png"), "one").unwrap();
+        let s = Seen::of(&d.join("a.png")).unwrap();
+        fs::write(d.join("a.png"), "longer now").unwrap();
+        assert_eq!(s.renamed(|_| false), None, "saved, not renamed");
+        fs::rename(d.join("a.png"), d.join("b.png")).unwrap();
+        assert_eq!(s.renamed(|_| false), Some(d.join("b.png")));
+        assert!(!s.unchanged(&Seen::of(&d.join("b.png")).unwrap()));
+        // moved to another folder: not followed there
+        fs::create_dir(d.join("sub")).unwrap();
+        fs::rename(d.join("b.png"), d.join("sub").join("c.png")).unwrap();
+        assert_eq!(s.renamed(|_| false), None);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn finds_a_renamed_file_and_not_its_twin() {
         let d = dir("find");
         let (a, twin) = (d.join("a.png"), d.join("twin.png"));
         fs::write(&a, "same").unwrap();
-        fs::write(d.join("other.png"), "else").unwrap();
+        // another size: with the same one, written in the same clock tick, it is a match too
+        fs::write(d.join("other.png"), "something else").unwrap();
         // a copy with the same size and time, as Explorer makes
         fs::copy(&a, &twin).unwrap();
         let t = fs::metadata(&a).unwrap().modified().unwrap();

@@ -376,6 +376,10 @@ fn poll_only(only: Option<&Path>) -> bool {
         sort_items(&mut items, sort, desc);
         let new: Vec<Entry> = items.into_iter().map(|i| i.entry).collect();
         if new == *held || new.is_empty() {
+            if !new.is_empty() {
+                SAME_NAMES.lock().unwrap().push(dir);
+                any = true;
+            }
             continue;
         }
         let l = Arc::new(new);
@@ -424,6 +428,14 @@ pub fn release_polled() {
 
 static LISTS: Mutex<Option<HashMap<PathBuf, Arc<Mutex<Slot>>>>> = Mutex::new(None);
 static CHANGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Folders written to since the last poll whose names are the same: files may have traded
+/// names (a batch renamer, done between two polls).
+static SAME_NAMES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The folders of `SAME_NAMES` since the last call.
+pub fn same_names() -> Vec<PathBuf> {
+    std::mem::take(&mut *SAME_NAMES.lock().unwrap())
+}
 
 fn build_pos(l: &[Entry]) -> PosMap {
     l.iter().cloned().enumerate().map(|(i, e)| (e, i)).collect()

@@ -396,6 +396,14 @@ impl ApplicationHandler<UserEvent> for Master {
             }
             UserEvent::Polled => {
                 crate::trace("polled");
+                // the same names, maybe on other files: drop each decoded image whose file
+                // has another size or time now
+                for dir in crate::source::same_names() {
+                    self.sh.cache.borrow_mut().retain(|e, d| match e {
+                        crate::source::Entry::File(p) if p.parent() == Some(dir.as_path()) => std::fs::metadata(p).is_ok_and(|m| m.len() == d.file_size && (d.modified.is_none() || m.modified().ok() == d.modified)),
+                        _ => true,
+                    });
+                }
                 self.adopt_lists();
                 crate::source::release_polled();
             }
