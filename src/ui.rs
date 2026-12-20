@@ -573,7 +573,9 @@ fn text_field(c: &mut Canvas, t: &mut Text, sf: f32, f: &mut Field, (x, y, w): (
     if sa <= f.first && sb >= last {
         (l, r) = (x0, x0 + width(t, Face::Regular, &chars[f.first..last].iter().collect::<String>(), px));
     } else if sa < sb {
-        for i in sa.clamp(f.first, last)..=sb.clamp(f.first, last) {
+        // only the places between whole letters: one inside a joined Bengali letter has no
+        // place of its own (0), and selecting "বাংলা" in "আমি বাংলা" marked the whole name
+        for i in cuts.iter().copied().filter(|i| (sa..=sb).contains(i) && (f.first..=last).contains(i)) {
             (l, r) = (l.min(at(i)), r.max(at(i)));
         }
     }
@@ -697,6 +699,28 @@ pub fn help_card(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, rows: &[(St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A selection marks only what it holds: the second word of a Bengali name, all of an
+    /// Arabic one. Why: places inside a joined letter read 0, and "বাংলা" marked the whole name.
+    #[test]
+    fn selection_marks_its_letters_only() {
+        let (w, h) = (1000usize, 440usize);
+        let marked = |s: &str, a: usize, b: usize| {
+            let mut buf = vec![0x191D21u32; w * h];
+            let mut t = Text::load().unwrap();
+            let mut f = Field::new(s, 250);
+            (f.anchor, f.caret) = (a, b);
+            let mut c = Canvas { buf: &mut buf, w, h };
+            modal_card(&mut c, &mut t, 2.0, "Rename", &[], Some(&mut f), &["Rename", "Cancel"], None, 1.0);
+            let (y, x0) = ((f.rect.1 + f.rect.3) as usize / 2, f.rect.0 as usize);
+            let cols: Vec<usize> = (x0..f.rect.2 as usize).filter(|x| buf[y * w + x] == ACCENT_FILL).collect();
+            (cols.first().copied().unwrap_or(0).saturating_sub(x0), cols.len(), t.width(s, 28.0))
+        };
+        let (from, n, whole) = marked("আমি বাংলা", 4, 9);
+        assert!(from > 40 && (n as f32) < whole * 0.7, "second word: from {from}, {n} of {whole}");
+        let (from, n, whole) = marked("مرحبا بالعالم 12", 0, 16);
+        assert!(from < 20 && (n as f32) > whole * 0.6, "all of it: from {from}, {n} of {whole}");
+    }
 
     /// A card redrawn over the same plain interface reuses its blur and paints the same pixels.
     #[test]
