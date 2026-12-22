@@ -12,6 +12,12 @@ use crate::event_loop::EventLoopBuilder;
 use crate::monitor::MonitorHandle;
 use crate::window::{BadIcon, Icon, Window, WindowAttributes};
 
+/// ArkImage's patch. The mouse buttons and keys held, as the newest mouse message gave them
+/// (its `MK_*` bits); `MOUSE_FROM_BUTTON` when that message was a button press.
+pub static MOUSE_KEYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The last `CursorMoved` came with a button press, not from a move of the pointer.
+pub const MOUSE_FROM_BUTTON: u32 = 1 << 31;
+
 /// Window Handle type used by Win32 API
 pub type HWND = isize;
 /// Menu Handle type used by Win32 API

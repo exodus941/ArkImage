@@ -483,6 +483,32 @@ const SWIPE_SIGN: f64 = 1.0;
 /// Chrome fade in/out duration.
 const FADE_SECS: f32 = 0.25;
 /// How often a window checks that its file was not deleted outside the app.
+/// A zoom box counts once the button was held this long. A click while the pointer still
+/// moved, on the way from one window to another, drew a box of a few px: 180% to 2000%.
+const ZOOM_HOLD: Duration = Duration::from_millis(200);
+
+/// The left button is up, by the newest mouse message (Windows; elsewhere not known).
+fn left_is_up() -> bool {
+    #[cfg(windows)]
+    {
+        // MK_LBUTTON
+        winit::platform::windows::MOUSE_KEYS.load(Ordering::Relaxed) & 1 == 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// This cursor position came with a button press: the pointer itself did not move.
+fn moved_by_press() -> bool {
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::{MOUSE_FROM_BUTTON, MOUSE_KEYS};
+        MOUSE_KEYS.load(Ordering::Relaxed) & MOUSE_FROM_BUTTON != 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 const GONE_EVERY: Duration = Duration::from_millis(2500);
 
 /// The next tick of a clock shared by every window, `every` apart. Periodic checks wait for
@@ -799,6 +825,8 @@ pub struct App {
     /// The left button went down while the cursor was outside the window as far as the app
     /// knew: `drag` starts at a stale point, and the first move puts it where the cursor is.
     drag_stale: bool,
+    /// When the left drag began: a zoom box counts from ZOOM_HOLD on.
+    drag_at: Instant,
     /// The left drag draws a zoom rectangle instead of panning (ACDSee style): always
     /// with the right button held, and without it when the image fits the window.
     drag_rect: bool,
@@ -1188,6 +1216,7 @@ impl App {
             hover: None,
             cursor_in: false,
             drag_stale: false,
+            drag_at: Instant::now(),
             slider_drag: false,
             anim_drag: false,
             gone_at: Instant::now() + GONE_EVERY,
@@ -4351,6 +4380,16 @@ impl App {
         })
     }
 
+    /// Forget a left drag and its zoom box, doing nothing with either.
+    fn drop_drag(&mut self) {
+        self.drag = None;
+        self.drag_rect = false;
+        self.drag_stale = false;
+        if self.zoom_rect.take().is_some() {
+            self.request_redraw();
+        }
+    }
+
     fn on_cursor_moved(&mut self) {
         let hover = self.hit_at(self.cursor).map(|h| h.id).filter(|id| !matches!(*id, "title" | "toolbar" | "bar"));
         let ch = self.window.as_ref().map(|w| w.inner_size().height as f32).unwrap_or(0.0);
@@ -6437,7 +6476,7 @@ impl App {
     pub fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, ev: WindowEvent) {
         // Drop the click that closed a popup (see stale_click), in every window.
         match &ev {
-            WindowEvent::CursorMoved { .. } => {
+            WindowEvent::CursorMoved { .. } if !moved_by_press() => {
                 if let Some(p) = &mut self.popup_closed {
                     p.2 = true;
                 }
@@ -6492,6 +6531,8 @@ impl App {
             }
             #[cfg(not(any(windows, target_os = "macos")))]
             WindowEvent::Occluded(o) => self.set_covered(o),
+            // another window took over mid-drag: the button comes up there
+            WindowEvent::Focused(false) => self.drop_drag(),
             WindowEvent::Focused(true) => {
                 // focused once by the user: later focus requests apply again
                 self.opens_quietly = false;
@@ -6621,6 +6662,10 @@ impl App {
                     self.request_redraw();
                 }
                 self.on_cursor_moved();
+                // the button came up over another window, which got the message: no drag now
+                if self.drag.is_some() && left_is_up() {
+                    self.drop_drag();
+                }
                 // the first move after a click from outside: the drag starts here
                 if std::mem::take(&mut self.drag_stale) {
                     if let Some((_, sp, _)) = self.drag {
@@ -6772,6 +6817,7 @@ impl App {
                     // pointer left. A click there drew a zoom box from that old point to the new
                     // one, and the image zoomed in on a click that never moved
                     self.drag_stale = !self.cursor_in;
+                    self.drag_at = Instant::now();
                     // pan when the image is bigger than the window, unless the right button is held
                     let pannable = self.layout.is_some_and(|l| l.sw > l.ww + 0.5 || l.sh > l.wh + 0.5);
                     self.drag_rect = self.right_down || !pannable;
@@ -6831,7 +6877,7 @@ impl App {
                         let zr = self.zoom_rect.take();
                         if rect {
                             // the rectangle as drawn, inside the image; none drawn, no zoom
-                            if let Some((a, b)) = zr {
+                            if let Some((a, b)) = zr.filter(|_| self.drag_at.elapsed() >= ZOOM_HOLD) {
                                 self.zoom_to_rect(a, b);
                             }
                             self.request_redraw();

@@ -973,6 +973,27 @@ fn insert_event_target_window_data(
     unsafe { super::set_window_long(thread_msg_target, GWL_USERDATA, input_ptr as isize) };
 }
 
+/// ArkImage's patch: a button press says where it was; the event did not. A window that heard
+/// no moves (covered, a menu open) then took the press at an old point. Tell it first.
+fn press_position(window: HWND, userdata: &WindowData, wparam: WPARAM, lparam: LPARAM) {
+    use crate::platform::windows::{MOUSE_FROM_BUTTON, MOUSE_KEYS};
+    let x = super::get_x_lparam(lparam as u32) as i32;
+    let y = super::get_y_lparam(lparam as u32) as i32;
+    let position = PhysicalPosition::new(x as f64, y as f64);
+    MOUSE_KEYS.store(wparam as u32 & 0xFFFF | MOUSE_FROM_BUTTON, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut w = userdata.window_state_lock();
+        if w.mouse.last_position == Some(position) {
+            return;
+        }
+        w.mouse.last_position = Some(position);
+    }
+    userdata.send_event(Event::WindowEvent {
+        window_id: RootWindowId(WindowId(window)),
+        event: WindowEvent::CursorMoved { device_id: DEVICE_ID, position },
+    });
+}
+
 /// Capture mouse input, allowing `window` to receive mouse events when the cursor is outside of
 /// the window.
 unsafe fn capture_mouse(window: HWND, window_state: &mut WindowState) {
@@ -1646,6 +1667,7 @@ unsafe fn public_window_callback_inner(
             let x = super::get_x_lparam(lparam as u32) as i32;
             let y = super::get_y_lparam(lparam as u32) as i32;
             let position = PhysicalPosition::new(x as f64, y as f64);
+            crate::platform::windows::MOUSE_KEYS.store(wparam as u32 & 0xFFFF, std::sync::atomic::Ordering::Relaxed);
 
             let cursor_moved;
             {
@@ -1787,6 +1809,7 @@ unsafe fn public_window_callback_inner(
 
             update_modifiers(window, userdata);
 
+            press_position(window, userdata, wparam, lparam);
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
                 event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Left },
@@ -1819,6 +1842,7 @@ unsafe fn public_window_callback_inner(
 
             update_modifiers(window, userdata);
 
+            press_position(window, userdata, wparam, lparam);
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
                 event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Right },
@@ -1851,6 +1875,7 @@ unsafe fn public_window_callback_inner(
 
             update_modifiers(window, userdata);
 
+            press_position(window, userdata, wparam, lparam);
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
                 event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Middle },
