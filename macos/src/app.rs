@@ -364,6 +364,25 @@ const SWIPE_SIGN: f64 = 1.0;
 
 /// Chrome fade in/out duration.
 const FADE_SECS: f32 = 0.25;
+/// A zoom box counts once the button was held this long. A click while the pointer still
+/// moved, on the way from one window to another, drew a box of a few px: 180% to 2000%.
+const ZOOM_HOLD: Duration = Duration::from_millis(200);
+
+/// The left button is up, by the event being handled.
+fn left_is_up() -> bool {
+    #[cfg(windows)]
+    {
+        // MK_LBUTTON
+        winit::platform::windows::MOUSE_KEYS.load(Ordering::Relaxed) & 1 == 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::plain_move()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    false
+}
+
 /// How often a window checks that its file was not deleted outside the app.
 const GONE_EVERY: Duration = Duration::from_millis(2500);
 
@@ -622,6 +641,8 @@ pub struct App {
     /// The left button went down while the cursor was outside the window as far as the app
     /// knew: `drag` starts at a stale point, and the first move puts it where the cursor is.
     drag_stale: bool,
+    /// When the left drag began: a zoom box counts from ZOOM_HOLD on.
+    drag_at: Instant,
     /// When the covered check last ran (macOS polls it).
     occ_checked: Instant,
     /// This frame's image placement for the GPU: (ox, oy, z, smooth), slide shift of the
@@ -976,6 +997,7 @@ impl App {
             stripped: false,
             opens_quietly: false,
             drag_stale: false,
+            drag_at: Instant::now(),
             occ_checked: Instant::now(),
             gpu_img: None,
             gpu_hq: None,
@@ -1841,6 +1863,9 @@ impl App {
     /// Covered (nothing of the window on screen): stop drawing, keep only the screen-sized
     /// copy, drop the surface; uncovered: draw again.
     fn set_covered(&mut self, o: bool) {
+        // test hook: ARKIMAGE_TEST_DRAW_HIDDEN draws a covered window too, so a test can run
+        // behind the user's windows or on a locked Mac
+        let o = o && std::env::var_os("ARKIMAGE_TEST_DRAW_HIDDEN").is_none();
         if o == self.occluded {
             return;
         }
@@ -4175,6 +4200,16 @@ impl App {
         })
     }
 
+    /// Forget a left drag and its zoom box, doing nothing with either.
+    fn drop_drag(&mut self) {
+        self.drag = None;
+        self.drag_rect = false;
+        self.drag_stale = false;
+        if self.zoom_rect.take().is_some() {
+            self.request_redraw();
+        }
+    }
+
     fn on_cursor_moved(&mut self) {
         let hover = self.hit_at(self.cursor).map(|h| h.id).filter(|id| !matches!(*id, "title" | "toolbar" | "bar"));
         let ch = self.window.as_ref().map(|w| w.inner_size().height as f32).unwrap_or(0.0);
@@ -6323,6 +6358,8 @@ impl App {
             }
             #[cfg(not(any(windows, target_os = "macos")))]
             WindowEvent::Occluded(o) => self.set_covered(o),
+            // another window took over mid-drag: the button comes up there
+            WindowEvent::Focused(false) => self.drop_drag(),
             WindowEvent::Focused(true) => {
                 // focused once by the user: later focus requests apply again
                 self.opens_quietly = false;
@@ -6452,6 +6489,10 @@ impl App {
                     self.request_redraw();
                 }
                 self.on_cursor_moved();
+                // the button came up over another window, which got the message: no drag now
+                if self.drag.is_some() && left_is_up() {
+                    self.drop_drag();
+                }
                 // the first move after a click from outside: the drag starts here
                 if std::mem::take(&mut self.drag_stale) {
                     if let Some((_, sp, _)) = self.drag {
@@ -6603,6 +6644,7 @@ impl App {
                     // pointer left. A click there drew a zoom box from that old point to the new
                     // one, and the image zoomed in on a click that never moved
                     self.drag_stale = !self.cursor_in;
+                    self.drag_at = Instant::now();
                     // pan when the image is bigger than the window, unless the right button is held
                     let pannable = self.layout.is_some_and(|l| l.sw > l.ww + 0.5 || l.sh > l.wh + 0.5);
                     self.drag_rect = self.right_down || !pannable;
@@ -6662,7 +6704,7 @@ impl App {
                         let zr = self.zoom_rect.take();
                         if rect {
                             // the rectangle as drawn, inside the image; none drawn, no zoom
-                            if let Some((a, b)) = zr {
+                            if let Some((a, b)) = zr.filter(|_| self.drag_at.elapsed() >= ZOOM_HOLD) {
                                 self.zoom_to_rect(a, b);
                             }
                             self.request_redraw();

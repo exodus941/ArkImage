@@ -218,6 +218,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     mac::hook_open_files(proxy.clone());
     mac::route_pinches();
+    mac::test_mouse();
     if let Some(l) = listener {
         ipc::serve(l, proxy.clone());
     }

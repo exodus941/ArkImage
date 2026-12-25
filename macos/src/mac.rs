@@ -929,3 +929,57 @@ pub fn order_front_quietly(w: &Window) {
         }
     }
 }
+
+/// The event being handled is a move with no button held. macOS sends such a move only when
+/// every button is up; a drag, and the position that comes with a press or a release, have
+/// types of their own.
+pub fn plain_move() -> bool {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let ev: *mut AnyObject = msg_send![app, currentEvent];
+        if ev.is_null() {
+            return false;
+        }
+        let kind: usize = msg_send![ev, type];
+        // NSEventTypeMouseMoved
+        kind == 5
+    }
+}
+
+/// Test hook ARKIMAGE_TEST_MOUSE=<pipe>: each line "<window number> <event type> <x> <y>"
+/// (points, from the window's lower left) becomes a mouse event in this app's own queue. It
+/// takes the way of a real one from there, and needs neither the pointer nor the focus:
+/// macOS hands an app in the background no posted mouse events.
+pub fn test_mouse() {
+    let Some(path) = std::env::var_os("ARKIMAGE_TEST_MOUSE") else { return };
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        #[repr(C)]
+        struct Point {
+            x: f64,
+            y: f64,
+        }
+        let Ok(f) = std::fs::File::open(path) else { return };
+        for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+            let v: Vec<f64> = l.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            let [win, kind, x, y] = v[..] else { continue };
+            type Make = unsafe extern "C-unwind" fn(*const AnyClass, Sel, usize, Point, usize, f64, isize, *mut AnyObject, isize, isize, f32) -> *mut AnyObject;
+            type Post = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, bool);
+            extern "C" {
+                fn objc_msgSend();
+            }
+            objc2::rc::autoreleasepool(|_| unsafe {
+                let make: Make = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                let post: Post = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                let down = if kind == 1.0 || kind == 6.0 { 1.0 } else { 0.0 };
+                let clicks = if kind == 5.0 { 0 } else { 1 };
+                let sel = sel!(mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:);
+                let e = make(class!(NSEvent), sel, kind as usize, Point { x, y }, 0, 0.0, win as isize, std::ptr::null_mut(), 0, clicks, down);
+                let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+                if !e.is_null() && !app.is_null() {
+                    post(app, sel!(postEvent:atStart:), e, false);
+                }
+            });
+        }
+    });
+}
