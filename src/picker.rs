@@ -41,6 +41,9 @@ const CLOSE_INSET: f32 = 10.0;
 const CHECK: f32 = 20.0;
 const CHECK_INSET: f32 = 12.0;
 const CHECK_HIT: f32 = 32.0;
+/// Open in the background: the checkbox's mirror in the cell's top-right corner, the same
+/// 20 px box and 32 px click area, with a 16 px icon. On the hovered cell only.
+const OPEN_ICON: f32 = 16.0;
 const STRIP: f32 = 52.0;
 /// Strip buttons: 32 px tall, 12 px side padding, 8 px apart, a 16 px icon 8 px before the label.
 const BTN_H: f32 = 32.0;
@@ -188,6 +191,8 @@ pub struct Picker {
     pub chosen: HashSet<Entry>,
     /// The cursor is on the hovered cell's checkbox.
     pub check_hover: bool,
+    /// The cursor is on the hovered cell's open-in-background button.
+    pub open_hover: bool,
     /// Strip button under the cursor, and the buttons as last drawn (id, x0, y0, x1, y1).
     pub strip_hover: Option<&'static str>,
     pub strip_hits: Vec<(&'static str, f32, f32, f32, f32)>,
@@ -269,11 +274,27 @@ impl Picker {
 
     /// Checkbox of cell `i` (x, y, size), and its click area (x0, y0, x1, y1).
     pub fn check_rect(&self, g: &Grid, i: usize, sf: f32) -> ((f32, f32, f32), (f32, f32, f32, f32)) {
+        self.corner_rect(g, i, sf, false)
+    }
+
+    /// Open-in-background button of cell `i`, as `check_rect` gives the checkbox.
+    pub fn open_rect(&self, g: &Grid, i: usize, sf: f32) -> ((f32, f32, f32), (f32, f32, f32, f32)) {
+        self.corner_rect(g, i, sf, true)
+    }
+
+    fn corner_rect(&self, g: &Grid, i: usize, sf: f32, right: bool) -> ((f32, f32, f32), (f32, f32, f32, f32)) {
         let cx = g.x0 + (i % g.cols) as f32 * g.cw;
         let cy = g.top + (i / g.cols) as f32 * g.ch - self.scroll;
-        let (x, y, s) = ((cx + CHECK_INSET * sf).round(), (cy + CHECK_INSET * sf).round(), (CHECK * sf).round());
+        let (y, s) = ((cy + CHECK_INSET * sf).round(), (CHECK * sf).round());
+        let x = if right { (cx + g.cw - CHECK_INSET * sf).round() - s } else { (cx + CHECK_INSET * sf).round() };
         let o = ((CHECK_HIT - CHECK) / 2.0 * sf).round();
         ((x, y, s), (x - o, y - o, x + s + o, y + s + o))
+    }
+
+    /// The cursor at (x, y) is on cell `i`'s open-in-background button.
+    pub fn on_open(&self, g: &Grid, i: usize, x: f32, y: f32, sf: f32) -> bool {
+        let (_, (x0, y0, x1, y1)) = self.open_rect(g, i, sf);
+        x >= x0 && x < x1 && y >= y0 && y < y1
     }
 
     /// The cursor at (x, y) is on cell `i`'s checkbox.
@@ -454,6 +475,13 @@ impl Picker {
                     c.fill_rrect(kx, ky, ks, ks, r, 0x101010, 0.72);
                     c.stroke_rrect(kx, ky, ks, ks, r, (2.0 * sf).round(), if hot { 0xFFFFFF } else { 0xC8C8C8 }, 1.0);
                 }
+            }
+            // open in the background: the checkbox's dark plate, the icon white under the cursor
+            if self.hover == Some(i) {
+                let ((kx, ky, ks), _) = self.open_rect(&g, i, sf);
+                c.fill_rrect(kx, ky, ks, ks, (4.0 * sf).round(), 0x101010, 0.72);
+                let col = if self.open_hover { 0xFFFFFF } else { 0xC8C8C8 };
+                crate::icons::draw(c, crate::icons::Icon::ExternalLink, kx + ks / 2.0, ky + ks / 2.0, (OPEN_ICON * sf).round(), col);
             }
             if let Some(t) = t.as_deref_mut() {
                 let px = 12.0 * sf;

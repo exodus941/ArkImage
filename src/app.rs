@@ -208,6 +208,23 @@ fn raise_quietly(w: &Window) {
     }
 }
 
+/// Puts the window right behind `front`, without activating either.
+#[cfg(windows)]
+fn put_behind(w: &Window, front: &Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
+    }
+    let (Ok(h), Ok(f)) = (w.window_handle(), front.window_handle()) else { return };
+    let (RawWindowHandle::Win32(h), RawWindowHandle::Win32(f)) = (h.as_raw(), f.as_raw()) else { return };
+    // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+    unsafe { SetWindowPos(h.hwnd.get(), f.hwnd.get(), 0, 0, 0, 0, 0x13) };
+}
+
+#[cfg(not(windows))]
+fn put_behind(_w: &Window, _front: &Window) {}
+
 /// macOS: the window's alpha, 0 while it paints its first frame unseen, then 1.
 #[cfg(target_os = "macos")]
 fn cloak(w: &Window, on: bool) {
@@ -640,6 +657,8 @@ struct View {
     pan_x: f64,
     pan_y: f64,
     pan_reset: bool,
+    /// Another image was asked for: the view starts anew when it takes the screen.
+    fresh: bool,
 }
 
 type ScaledKey = (u64, u32, u32, u64);
@@ -765,6 +784,14 @@ pub struct App {
     uncovered_at: Option<Instant>,
     /// Opened on another monitor than the one in use: shown without taking the focus.
     opens_quietly: bool,
+    /// Opened from Select Image: this window shows behind that one.
+    pub behind: Option<Arc<Window>>,
+    /// Select Image: images the master is to open in new windows behind this one.
+    pub open_behind: Vec<Entry>,
+    /// The windows opened so since Select Image opened, by id, newest last.
+    pub opened_behind: Vec<u64>,
+    /// Select Image closed: the master switches to the newest of them.
+    pub picker_left: bool,
     /// GPU path: this window gave its full texture back (covered, or past the budget) and
     /// shows its screen-sized copy, or the thumbnail; it decodes again when used.
     stripped: bool,
@@ -1127,6 +1154,10 @@ impl App {
             park_cloaked: false,
             uncovered_at: None,
             opens_quietly: false,
+            behind: None,
+            open_behind: Vec::new(),
+            opened_behind: Vec::new(),
+            picker_left: false,
             stripped: false,
             occ_checked: Instant::now(),
             gpu_img: None,
@@ -1637,6 +1668,7 @@ impl App {
             None
         };
         self.current = Some((e, d));
+        self.fresh_view();
         self.unpainted = Some(Instant::now());
         self.invalidate();
         self.update_title();
@@ -1673,6 +1705,13 @@ impl App {
             }
             // Decode the current image alone first; neighbours would compete for memory bandwidth.
             self.request(e);
+            // the old image stays as it is drawn. Scaling it anew here held the new one back:
+            // decoded in 43 ms, it showed after 170 ms, or 2.4 s with the sharpening pass
+            if self.current.is_some() {
+                self.request_redraw();
+                self.update_title();
+                return;
+            }
         }
         self.invalidate();
         self.update_title();
@@ -1734,6 +1773,17 @@ impl App {
                 }
             }
         }
+        // the view starts anew with the new image, not here: until that is decoded the old one
+        // stays on screen, and it jumped from its zoom to the default view first
+        self.view.fresh = true;
+        self.show_current();
+    }
+
+    /// The first image shown after `go_to`: no rotation, no flips, the default zoom.
+    fn fresh_view(&mut self) {
+        if !std::mem::take(&mut self.view.fresh) {
+            return;
+        }
         self.view.rotation = 0;
         self.view.flip_h = false;
         self.view.flip_v = false;
@@ -1741,7 +1791,6 @@ impl App {
             self.view.user_zoom = None;
         }
         self.view.pan_reset = true;
-        self.show_current();
     }
 
     fn len(&self) -> usize {
@@ -3696,7 +3745,7 @@ impl App {
                         self.request_redraw();
                     }
                     crate::trace("resize end");
-                } else if !self.scaled_hq {
+                } else if !self.scaled_hq && ready {
                     let img = self.scale_with_preset(&base, sw, sh);
                     self.scaled = Some((key, img));
                     self.scaled_hq = true;
@@ -5937,6 +5986,8 @@ impl App {
             self.picker.dir_time = now;
         }
         self.picker.open = true;
+        self.opened_behind.clear();
+        self.picker_left = false;
         self.picker.sel = self.index();
         self.picker.hover = None;
         if let Some(g) = self.picker_grid() {
@@ -5948,6 +5999,7 @@ impl App {
 
     fn close_picker(&mut self) {
         self.picker.open = false;
+        self.picker_left = true;
         self.picker_multi_off();
         // drop queued thumbnail work and the cached background
         self.picker.bg.clear();
@@ -5973,6 +6025,18 @@ impl App {
     fn picker_index_at_cursor(&self) -> Option<usize> {
         let g = self.picker_grid()?;
         self.picker.index_at(&g, self.cursor.0 as f32, self.cursor.1 as f32, self.len())
+    }
+
+    /// Open cell `i` in a new window behind this one; the grid stays as it is.
+    fn picker_open_behind(&mut self, i: usize) {
+        if let Some(e) = self.playlist.as_ref().and_then(|pl| pl.get(i).cloned()) {
+            self.open_behind.push(e);
+        }
+    }
+
+    /// The handle a window opened behind this one needs.
+    pub fn win(&self) -> Option<Arc<Window>> {
+        self.window.clone()
     }
 
     fn picker_multi_off(&mut self) {
@@ -6383,11 +6447,20 @@ impl App {
                 attrs = attrs.with_active(false);
             }
         }
+        if self.behind.is_some() {
+            self.opens_quietly = true;
+            attrs = attrs.with_active(false);
+        }
         crate::trace("resumed");
         let win = Arc::new(el.create_window(attrs).expect("create window"));
         self.geom = restored.map(|r| (r.0, r.1, r.2, r.3));
         self.was_max = self.cfg.win_max && restored.is_some();
         if self.was_max {
+            // maximizing shows and activates a window at once: one that opens behind
+            // another stays unseen meanwhile, and gives the focus back below
+            if self.behind.is_some() {
+                cloak(&win, true);
+            }
             win.set_maximized(true);
         }
         crate::trace("window created");
@@ -6416,9 +6489,16 @@ impl App {
         if let Some(w) = self.window.clone() {
             cloak(&w, true);
             w.set_visible(true);
+            let front = self.behind.take();
             #[cfg(windows)]
-            if self.opens_quietly {
+            if self.opens_quietly && front.is_none() {
                 raise_quietly(&w);
+            }
+            if let Some(f) = front {
+                if self.was_max {
+                    f.focus_window();
+                }
+                put_behind(&w, &f);
             }
             self.reveal_by = Some(Instant::now() + REVEAL_WAIT);
             self.render();
@@ -6452,6 +6532,15 @@ impl App {
         if let Some(w) = &self.window {
             w.focus_window();
         }
+    }
+
+    /// Bring this window to the front with the focus, also one that opened quietly.
+    pub fn switch_to(&mut self) {
+        self.opens_quietly = false;
+        if let Some(w) = &self.window {
+            w.set_minimized(false);
+        }
+        self.focus();
     }
 
     pub fn is_focused(&self) -> bool {
@@ -6627,10 +6716,15 @@ impl App {
                     (Some(i), Some(g)) => self.picker.on_check(&g, i, cx, cy, self.sf()),
                     _ => false,
                 };
-                if h != self.picker.hover || ch != self.picker.close_hover || kh != self.picker.check_hover || sh != self.picker.strip_hover {
+                let oh = match (h, self.picker_grid()) {
+                    (Some(i), Some(g)) => self.picker.on_open(&g, i, cx, cy, self.sf()),
+                    _ => false,
+                };
+                if h != self.picker.hover || ch != self.picker.close_hover || oh != self.picker.open_hover || kh != self.picker.check_hover || sh != self.picker.strip_hover {
                     self.picker.hover = h;
                     self.picker.close_hover = ch;
                     self.picker.check_hover = kh;
+                    self.picker.open_hover = oh;
                     self.picker.strip_hover = sh;
                     self.request_redraw();
                 }
@@ -6725,7 +6819,9 @@ impl App {
                     } else if let Some(i) = self.picker_index_at_cursor() {
                         // the checkbox, or any cell in multi-select, toggles the cell
                         let on_box = self.picker_grid().is_some_and(|g| self.picker.on_check(&g, i, x, y, self.sf()));
-                        if on_box || self.picker.multi {
+                        if self.picker_grid().is_some_and(|g| self.picker.on_open(&g, i, x, y, self.sf())) {
+                            self.picker_open_behind(i);
+                        } else if on_box || self.picker.multi {
                             self.picker_toggle(i);
                         } else {
                             self.go_to(i);
@@ -6894,6 +6990,12 @@ impl App {
                                 self.next();
                             }
                         }
+                    }
+                }
+                // on an image of the grid: open it in the background; beside one, nothing
+                (MouseButton::Middle, ElementState::Pressed) if self.picker.open => {
+                    if let Some(i) = self.picker_index_at_cursor().filter(|_| self.picker.bar_drag.is_none()) {
+                        self.picker_open_behind(i);
                     }
                 }
                 (MouseButton::Middle, ElementState::Pressed) => self.mouse_bind(el, 1),

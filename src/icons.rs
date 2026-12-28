@@ -53,6 +53,7 @@ pub enum Icon {
     FlipH,
     FlipV,
     Keyboard,
+    ExternalLink,
 }
 
 fn svg(i: Icon) -> &'static str {
@@ -70,6 +71,7 @@ fn svg(i: Icon) -> &'static str {
         Icon::ChevronDown => include_str!("../assets/icons/chevron-down.svg"),
         Icon::Close => include_str!("../assets/icons/x.svg"),
         Icon::Keyboard => include_str!("../assets/icons/keyboard.svg"),
+        Icon::ExternalLink => include_str!("../assets/icons/external-link.svg"),
         Icon::Square => include_str!("../assets/icons/square.svg"),
         Icon::Squares => include_str!("../assets/icons/squares.svg"),
         Icon::SelectAll => include_str!("../assets/icons/select-all.svg"),
