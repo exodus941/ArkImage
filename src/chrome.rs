@@ -26,7 +26,7 @@ pub fn reset_anim_band() {
 pub fn last_anim_band() -> Option<(usize, usize)> {
     ANIM_BAND.with(|b| b.get())
 }
-pub use bar::{fmt_speed, page_label};
+pub use bar::{fmt_speed, lens as bar_lens, page_label};
 /// Bottom-bar icon size, design px (menus align to the icon's edges).
 
 /// Title bar height: Windows draws its own 24 px bar; macOS uses the system's 28 pt bar

@@ -116,6 +116,7 @@ can rebuild it against other versions of them. dav1d (AVIF decoding) is BSD-2-Cl
 - [Geist and Geist Mono](https://github.com/vercel/geist-font) by Vercel, v1.9.2, SIL Open Font License 1.1 (`assets/fonts/OFL-Geist.txt`).
 - [Figtree](https://github.com/erikdkennedy/figtree) by Erik Kennedy, SIL Open Font License 1.1 (`assets/fonts/OFL-Figtree.txt`).
 - [Tabler Icons](https://github.com/tabler/tabler-icons) by Paweł Kuna, v3.52.0, MIT License (`assets/icons/LICENSE-tabler.txt`).
+- The glass edge of the bottom bar follows [rust-glass](https://github.com/MasterKPG/rust-glass) by Mohammad Amara, MIT License (`assets/LICENSE-rust-glass.txt`).
 - [rlottie](https://github.com/Samsung/rlottie) by Samsung, MIT License.
 - [dav1d](https://code.videolan.org/videolan/dav1d) by VideoLAN, BSD-2-Clause, through libheif.
 - The FSR 1 EASU filter follows [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR), MIT License.

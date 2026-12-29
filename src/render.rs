@@ -102,6 +102,9 @@ pub(crate) fn pm(p: u32) -> [f32; 4] {
     }
 }
 
+/// Channels this close (0-255) are a grey: a packed grey unpacks at most 2.03 apart.
+const GREY_SPREAD: f32 = 2.1;
+
 #[inline]
 pub(crate) fn from_pm(v: [f32; 4], class: u32) -> u32 {
     let a = v[3].round().clamp(0.0, 255.0) as u32;
@@ -110,8 +113,12 @@ pub(crate) fn from_pm(v: [f32; 4], class: u32) -> u32 {
         return rgb(q(v[0]), q(v[1]), q(v[2]));
     }
     let r5 = (v[0].max(0.0) * 31.0 / 255.0).round().min(31.0) as u32;
-    let g6 = (v[1].max(0.0) * 63.0 / 255.0).round().min(63.0) as u32;
-    let b5 = (v[2].max(0.0) * 31.0 / 255.0).round().min(31.0) as u32;
+    // a grey takes the green step nearest its red and blue. Green has twice their steps and
+    // rounded on its own: the bar's tint (#101010 at 66%) came out 4 levels greener
+    let grey = (v[0] - v[1]).abs() <= GREY_SPREAD && (v[2] - v[1]).abs() <= GREY_SPREAD && (v[0] - v[2]).abs() <= GREY_SPREAD;
+    let g = if grey { r5 as f32 * 255.0 / 31.0 } else { v[1] };
+    let g6 = (g.max(0.0) * 63.0 / 255.0).round().min(63.0) as u32;
+    let b5 = if grey { r5 } else { (v[2].max(0.0) * 31.0 / 255.0).round().min(31.0) as u32 };
     HOLE | class << 26 | (r5 << 11 | g6 << 5 | b5) << 8 | a
 }
 
@@ -759,6 +766,23 @@ mod tests {
         assert!(is_glass(s) && glass_left(s).abs_diff(127) <= 2 && s & 0xFF_FFFF == 0);
         // plain pixels and GPU holes are never glass
         assert!(!is_glass(rgb(255, 255, 255)) && !is_glass(HOLE));
+    }
+
+    #[test]
+    fn greys_over_a_hole_stay_grey() {
+        // every grey at every opacity, then a second grey over it, as a badge on the bar
+        for c in 0..=255u32 {
+            for a in 1..255u32 {
+                let one = mix(HOLE, rgb(c, c, c), a);
+                for p in [one, mix(one, rgb(255, 255, 255), 31), mix(one, rgb(16, 16, 16), 150)] {
+                    let v = pm(p);
+                    assert!((v[0] - v[1]).abs() < 2.1 && v[0] == v[2], "grey {c} at {a}: {v:?}");
+                }
+            }
+        }
+        // a colour keeps its own green
+        let v = pm(mix(HOLE, rgb(200, 100, 50), 128));
+        assert!((v[1] - 50.2).abs() <= 2.1, "{v:?}");
     }
 
     #[test]

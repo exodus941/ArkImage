@@ -307,7 +307,9 @@ fn backdrop(hwnd: isize, on: bool) -> bool {
     extern "system" {
         fn GetWindowLongPtrW(h: isize, i: i32) -> isize;
         fn SetWindowLongPtrW(h: isize, i: i32, v: isize) -> isize;
+        fn SendMessageW(h: isize, m: u32, w: usize, l: isize) -> isize;
     }
+    const WM_NCACTIVATE: u32 = 0x86;
     const WS_SYSMENU: isize = 0x0008_0000;
     let kind: i32 = if on { 3 } else { 1 };
     if unsafe { DwmSetWindowAttribute(hwnd, 38, &kind as *const i32 as _, 4) } < 0 {
@@ -321,6 +323,11 @@ fn backdrop(hwnd: isize, on: bool) -> bool {
         SetWindowLongPtrW(hwnd, -16, if on { s & !WS_SYSMENU } else { s | WS_SYSMENU });
         let m = if on { Margins(-1, -1, -1, -1) } else { Margins(0, 0, 0, 0) };
         DwmExtendFrameIntoClientArea(hwnd, &m);
+        // a window that opened without the focus never got this message: its backdrop was a
+        // flat grey (67 over white and over black alike) until the user clicked it
+        if on {
+            SendMessageW(hwnd, WM_NCACTIVATE, 1, 0);
+        }
     }
     true
 }
@@ -405,6 +412,51 @@ fn acrylic(w: &Window, on: bool, _bg: u32) -> bool {
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn acrylic(_w: &Window, _on: bool, _bg: u32) -> bool {
     false
+}
+
+/// The window glass shows through a GPU frame. Windows 11 22H2 and later: its backdrop is
+/// drawn behind the whole window. Windows 10's blur has not been tested so, and keeps the
+/// processor. Test hook: ARKIMAGE_GLASS_GPU=0 keeps the processor here too.
+fn glass_on_gpu() -> bool {
+    #[cfg(windows)]
+    {
+        static OK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            #[repr(C)]
+            struct Ver {
+                size: u32,
+                major: u32,
+                minor: u32,
+                build: u32,
+                platform: u32,
+                sp: [u16; 128],
+            }
+            #[link(name = "ntdll")]
+            extern "system" {
+                fn RtlGetVersion(v: *mut Ver) -> i32;
+            }
+            let mut v = Ver { size: std::mem::size_of::<Ver>() as u32, major: 0, minor: 0, build: 0, platform: 0, sp: [0; 128] };
+            unsafe { RtlGetVersion(&mut v) };
+            v.build >= 22621 && std::env::var("ARKIMAGE_GLASS_GPU").as_deref() != Ok("0")
+        });
+        *OK
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+/// Make the window's own surface fully clear. It holds the processor's last frame, and the
+/// GPU's layer over it is see-through while the window glass shows.
+#[cfg(windows)]
+fn clear_under(win: &Arc<Window>, w: u32, h: u32) -> bool {
+    let Ok(ctx) = softbuffer::Context::new(win.clone()) else { return false };
+    let Ok(mut s) = softbuffer::Surface::new(&ctx, win.clone()) else { return false };
+    let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else { return false };
+    if s.resize(nw, nh).is_err() {
+        return false;
+    }
+    let Ok(mut b) = s.buffer_mut() else { return false };
+    b.fill(0);
+    b.present().is_ok()
 }
 
 /// The background grey over the blur at this alpha: 33%, the user's value (black at 38%
@@ -694,10 +746,12 @@ impl Shared {
     pub fn new(proxy: EventLoopProxy<UserEvent>, cfg: &Config) -> Self {
         // the first image decodes before any window has a GPU surface: upload from the
         // start when the setting is on (a GPU that then fails turns this off again)
-        // Windows: off until a window takes the GPU. The first window is alone and draws on
-        // the processor (the glass); its image went to the GPU and showed as the 512 px
-        // thumbnail.
+        // Windows: off until a window takes the GPU. Windows start on the processor; an image
+        // that went to the GPU showed there as its 512 px thumbnail.
         let gpu_on = cfg.gpu && std::env::var("ARKIMAGE_GPU").as_deref() != Ok("0") && !cfg!(windows);
+        if cfg.gpu && glass_on_gpu() && std::env::var("ARKIMAGE_GPU").as_deref() != Ok("0") && cfg!(windows) {
+            crate::gpu::start();
+        }
         crate::gpu::DECODE_TO_GPU.store(gpu_on, Ordering::Relaxed);
         let wanted = Arc::new(Mutex::new(HashMap::new()));
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 3);
@@ -927,6 +981,8 @@ pub struct App {
     /// and stays on the processor (taking the GPU for one frame sent the first image there).
     glass_known: bool,
     glass_loaded: bool,
+    /// The size at which the window's own surface was cleared under the GPU's layer.
+    under: Option<(u32, u32)>,
     glass_from: f32,
     glass_at: Instant,
     fullscreen: bool,
@@ -1234,6 +1290,7 @@ impl App {
             glass_known: false,
             glass_want: false,
             glass_loaded: false,
+            under: None,
             glass_from: 1.0,
             glass_at: Instant::now(),
             fullscreen: false,
@@ -2044,6 +2101,10 @@ impl App {
     /// Covered (nothing of the window on screen): stop drawing, keep only the screen-sized
     /// copy, drop the surface; uncovered: draw again.
     fn set_covered(&mut self, o: bool) {
+        // the lone window with the glass stays awake under another window, as it did on the
+        // processor: put to sleep, it was blank for up to half a second when uncovered
+        #[cfg(windows)]
+        let o = o && !(self.glass_on && self.window.as_ref().is_some_and(|w| w.is_minimized() != Some(true)));
         if o == self.occluded {
             return;
         }
@@ -3062,14 +3123,19 @@ impl App {
     }
 
     /// The GPU setting, with the ARKIMAGE_GPU=0 test override (never saved).
-    /// Windows: never while the window glass shows (one window open). A DirectX swap chain
-    /// covers the glass: the blur behind the window reached neither an HWND swap chain
-    /// (Opaque only) nor a DirectComposition one (#000000 under a clear GPU frame, also
-    /// with the Windows 11 Acrylic backdrop). The window switches to the GPU once the
-    /// glass has faded out, when a second window opens.
+    /// Windows 10: never while the window glass shows (one window open). The window switches
+    /// to the GPU once the glass has faded out, when a second window opens.
+    /// Windows 11 shows the glass through the GPU's frame (see `clear_under`).
     fn gpu_wanted(&self) -> bool {
-        let glass = cfg!(windows) && (self.glass_on || self.glass_loaded || !self.glass_known) && std::env::var_os("ARKIMAGE_GPU_SELFTEST").is_none();
-        self.cfg.gpu && !glass && std::env::var("ARKIMAGE_GPU").as_deref() != Ok("0") && !self.too_big_for_gpu()
+        let glass = !glass_on_gpu() && (self.glass_on || self.glass_loaded || !self.glass_known) && std::env::var_os("ARKIMAGE_GPU_SELFTEST").is_none();
+        if !self.cfg.gpu || glass || std::env::var("ARKIMAGE_GPU").as_deref() == Ok("0") {
+            return false;
+        }
+        if !crate::gpu::ready() {
+            crate::gpu::start();
+            return false;
+        }
+        !self.too_big_for_gpu()
     }
 
     /// The image shown has a side past the GPU's texture limit (16,384 px on Apple
@@ -3417,6 +3483,7 @@ impl App {
             bg_alpha,
             checker: self.cfg.transparent_grid,
             radii: [crate::chrome::GLASS_BLUR * sf, crate::ui::CARD_BLUR * sf / 3.0, 12.0 * sf],
+            lens: crate::chrome::bar_lens(w as f32, h as f32, sf),
             slide_old: self.gpu_slide,
             motion: if self.gpu_slide.is_some() { self.gpu_motion } else { 0.0 },
             settle: self.gpu_settle,
@@ -3512,8 +3579,15 @@ impl App {
                 return;
             }
             self.render_gpu(w, h);
+            // after the GPU's first frame, never before it: the window was empty in between
+            #[cfg(windows)]
+            if self.gpu.is_some() && self.unpainted.is_none() && (self.glass_on || self.glass_loaded) && self.under != Some((w, h)) {
+                self.under = clear_under(&win, w, h).then_some((w, h));
+                crate::trace(&format!("window surface cleared under the GPU: {:?}", self.under));
+            }
             return;
         }
+        self.under = None;
         let Some(mut surface) = self.surface.take() else { return };
         if surface.resize(NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap()).is_ok() {
             if let Ok(mut buf) = surface.buffer_mut() {
@@ -7348,7 +7422,12 @@ impl App {
             self.unpainted = Some(now);
             self.request_redraw();
         }
-        [caret_at, self.next_frame_at, self.toast.as_ref().map(|t| t.1), fade_at, gone_at, pinch_end, slide_at, ui_at, retry_at, self.fs_restore_at, hook_at, pinch_hook_at, occ_at, self.reveal_by]
+        // the GPU became ready: this window moves over with its next frame
+        let gpu_at = crate::gpu::starting().then(|| now + Duration::from_millis(30));
+        if gpu_at.is_none() && self.window.is_some() && self.gpu_wanted() != self.gpu_cfg {
+            self.request_redraw();
+        }
+        [gpu_at, caret_at, self.next_frame_at, self.toast.as_ref().map(|t| t.1), fade_at, gone_at, pinch_end, slide_at, ui_at, retry_at, self.fs_restore_at, hook_at, pinch_hook_at, occ_at, self.reveal_by]
             .into_iter()
             .flatten()
             .min()

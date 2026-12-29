@@ -80,6 +80,27 @@ pub fn get() -> Option<Arc<Gpu>> {
     .clone()
 }
 
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Windows: make the GPU on a thread, once. It takes about a second (cold), and a window
+/// that waited for it showed its image after 1.2 s, not 0.2 s: windows start on the
+/// processor and move over when `ready` says so.
+pub fn start() {
+    if !STARTED.swap(true, Ordering::Relaxed) {
+        std::thread::spawn(get);
+    }
+}
+
+/// `get` answers without waiting. Elsewhere it is quick and always asked directly.
+pub fn ready() -> bool {
+    !cfg!(windows) || GPU.get().is_some()
+}
+
+/// The thread of `start` is still at it.
+pub fn starting() -> bool {
+    STARTED.load(Ordering::Relaxed) && !ready()
+}
+
 const QUARTER: u32 = 4;
 /// Rows per upload band: 256 rows of a 6016 px image is 6 MB.
 pub const BAND: u32 = 256;
@@ -607,13 +628,85 @@ fn grain(v: VOut) -> @location(0) vec4<f32> {
 @group(0) @binding(3) var b2: texture_2d<f32>;
 @group(0) @binding(4) var b3: texture_2d<f32>;
 @group(0) @binding(5) var csm: sampler;
-struct C { post: f32, p1: f32, p2: f32, p3: f32 };
+struct C {
+    post: f32, p1: f32, p2: f32, p3: f32,
+    bar: vec4<f32>,       // the bottom bar: x, y, w, h (w 0: no lens)
+    lens: vec4<f32>,      // corner radius, width of the curved edge, bend, px; colour split
+};
 @group(0) @binding(6) var<uniform> cu: C;
 
 fn out(c: vec4<f32>) -> vec4<f32> {
     // a PostMultiplied surface wants straight colour
     if (cu.post > 0.5 && c.a > 0.0 && c.a < 1.0) { return vec4<f32>(c.rgb / c.a, c.a); }
     return c;
+}
+
+// ---- the bottom bar as a lens (after rust-glass, MIT: assets/LICENSE-rust-glass.txt) ----
+// The glass is flat in the middle and curves down near its outline. The curved part bends
+// a ray inwards, so the edge shows the image from further inside.
+
+// a quarter circle: 1 at the outline, falling steeply to 0 where the glass is flat
+fn bevel(t: f32) -> f32 {
+    let u = 1.0 - clamp(t, 0.0, 1.0);
+    return 1.0 - sqrt(max(1.0 - u * u, 0.0));
+}
+
+// how far inwards the image is taken from, `depth` px inside the outline
+fn bend(depth: f32) -> f32 { return cu.lens.z * bevel(depth / max(cu.lens.y, 1.0)); }
+
+// the layer at a point in px, from the bilinear sampler
+fn seen(p: vec2<f32>) -> vec4<f32> {
+    let d = vec2<f32>(textureDimensions(lay));
+    return textureSampleLevel(lay, csm, clamp(p, vec2<f32>(0.5), d - vec2<f32>(0.5)) / d, 0.0);
+}
+
+fn in_bar(p: vec2<f32>) -> bool {
+    return cu.bar.z > 0.0 && all(p >= cu.bar.xy) && all(p < cu.bar.xy + cu.bar.zw);
+}
+
+fn lens(p: vec2<f32>, soft: vec4<f32>) -> vec4<f32> {
+    // distance to the outline (negative inside) and the outward direction
+    let half = cu.bar.zw * 0.5;
+    let c = p - (cu.bar.xy + half);
+    let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), c >= vec2<f32>(0.0));
+    let q = abs(c) - (half - cu.lens.x);
+    var d: f32;
+    var n: vec2<f32>;
+    if (q.x > 0.0 && q.y > 0.0) {
+        d = length(q) - cu.lens.x;
+        n = s * normalize(q);
+    } else if (q.x > q.y) {
+        d = q.x - cu.lens.x;
+        n = vec2<f32>(s.x, 0.0);
+    } else {
+        d = q.y - cu.lens.x;
+        n = vec2<f32>(0.0, s.y);
+    }
+    let depth = max(-d, 0.0);
+    var sharp: vec4<f32>;
+    if (depth < cu.lens.y) {
+        // one pixel at the rim covers many image pixels: 16 steps through the pixel's depth,
+        // each for its own colour, red bent more than blue
+        var sum = vec4<f32>(0.0);
+        var ws = vec3<f32>(0.0);
+        for (var i = 0; i < 16; i++) {
+            let t = (f32(i) + 0.5) / 16.0;
+            let sub = (f32((i * 5 + 2) % 16) + 0.5) / 16.0 - 0.5;
+            let w = max(vec3<f32>(1.0) - abs(vec3<f32>(t) - vec3<f32>(0.0, 0.5, 1.0)) * 1.9, vec3<f32>(0.0));
+            let k = bend(max(depth + sub, 0.0)) * (1.0 + cu.lens.w * (1.0 - 2.0 * t)) + sub;
+            let e = seen(p - n * k);
+            sum += vec4<f32>(e.rgb * w, e.a / 16.0);
+            ws += w;
+        }
+        sharp = vec4<f32>(sum.rgb / ws, sum.a);
+    } else {
+        sharp = seen(p);
+    }
+    // the soft picture over the sharp one keeps the icons readable; the rim is clearer
+    let glass = mix(sharp, soft, mix(0.25, 0.75, smoothstep(0.0, cu.lens.y, depth)));
+    // a pixel the outline cuts: its part outside shows the image as it is. The bent image
+    // there left light dots on the corners
+    return mix(seen(p), glass, clamp(0.5 - d, 0.0, 1.0));
 }
 
 @fragment
@@ -630,7 +723,10 @@ fn comp(v: VOut) -> @location(0) vec4<f32> {
     let a = f32(o & 255u) / 255.0;
     var under: vec4<f32>;
     let uv = v.pos.xy / vec2<f32>(textureDimensions(lay));
-    if (cls == 1u) { under = textureSampleLevel(b1, csm, uv, 0.0); }
+    if (cls == 1u) {
+        under = textureSampleLevel(b1, csm, uv, 0.0);
+        if (in_bar(v.pos.xy)) { under = lens(v.pos.xy, under); }
+    }
     else if (cls == 2u) { under = textureSampleLevel(b2, csm, uv, 0.0); }
     else if (cls == 3u) { under = textureSampleLevel(b3, csm, uv, 0.0); }
     else { under = textureLoad(lay, p, 0); }
@@ -1394,6 +1490,9 @@ pub struct Frame<'a> {
     /// Blur radii in target px for classes 1-3 (bar, card, picker), each as the
     /// processor's three box passes: per-pass radius.
     pub radii: [f32; 3],
+    /// The bottom bar as a lens: its x, y, w, h, corner radius, width of the curved edge
+    /// and bend, px, then the colour split (0-1). None: frost alone.
+    pub lens: Option<[f32; 8]>,
     /// A slide: the last settled layer, shifted this many px.
     pub slide_old: Option<f64>,
     /// Keep this frame's layer as the settled one (for the next slide).
@@ -1506,8 +1605,22 @@ impl GpuWin {
             (true, Some(m)) => m,
             _ => wgpu::CompositeAlphaMode::Opaque,
         };
+        // Windows: once see-through, it stays so, and opaque frames cover all under them. Making
+        // the layer again when a second window opened showed one black frame. The covered
+        // check there reads the windows, not this
+        if cfg!(windows) && !on {
+            return;
+        }
         if self.config.alpha_mode != want {
             self.config.alpha_mode = want;
+            // Windows: a swap chain keeps the alpha mode it was made with, and configuring it
+            // again only resizes it. It stayed opaque, and the window glass was black under it.
+            // Only one target fits a window: the old one goes first
+            if cfg!(windows) && self.surface.take().is_some() {
+                self.configured = false;
+                self.unpark();
+                return;
+            }
             if let Some(s) = &self.surface {
                 self.configured = configure(s, &self.gpu.device, &self.config);
             }
@@ -2173,7 +2286,8 @@ impl GpuWin {
         // Core Animation composites a non-opaque CAMetalLayer as premultiplied, whatever
         // wgpu calls the mode (measured: straight colour came out 54 where 38 was right)
         let post = self.config.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied && !cfg!(target_os = "macos");
-        let cu = g.uniform(&f32s(&[if post { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]));
+        let l = f.lens.unwrap_or_default();
+        let cu = g.uniform(&f32s(&[if post { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7]]));
         let out_v = st.texture.create_view(&Default::default());
         let cbg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
