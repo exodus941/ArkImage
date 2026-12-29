@@ -117,15 +117,54 @@ impl Master {
     /// Open a window for a file handed over by another launch.
     fn open(&mut self, el: &ActiveEventLoop, arg: Option<PathBuf>) {
         // Follow the newest window: maximized on its monitor if it is, else cascade from it.
-        let newest = self.windows.iter().rev().find_map(|w| w.win_state().map(|s| (s, w.outer_position())));
-        let place = match newest {
-            Some((s, _)) if s.max => Place::Exact(backup::WinState { fs: false, label: String::new(), ..s }),
-            Some((_, Some((x, y)))) => Place::Cascade(x, y),
-            _ => Place::Saved,
-        };
+        let place = self.next_place();
         let i = self.add_window(arg);
         self.windows[i].resumed(el, place);
         self.windows[i].focus();
+    }
+
+    fn next_place(&self) -> Place {
+        let newest = self.windows.iter().rev().find_map(|w| w.win_state().map(|s| (s, w.outer_position())));
+        match newest {
+            Some((s, _)) if s.max => Place::Exact(backup::WinState { fs: false, label: String::new(), ..s }),
+            Some((_, Some((x, y)))) => Place::Cascade(x, y),
+            _ => Place::Saved,
+        }
+    }
+
+    /// Select Image: open the images asked for behind the window that asked, which keeps
+    /// the focus. Once its grid closes, switch to the last of them still open.
+    fn picker_windows(&mut self, el: &ActiveEventLoop) {
+        while let Some(i) = self.windows.iter().position(|w| !w.open_behind.is_empty()) {
+            let front = self.windows[i].win();
+            for e in std::mem::take(&mut self.windows[i].open_behind) {
+                #[cfg(windows)]
+                crate::stackdump::beat();
+                let place = self.next_place();
+                let file = if let crate::source::Entry::File(p) = &e { Some(p.clone()) } else { None };
+                let inside = file.is_none();
+                let k = self.add_window(file);
+                self.windows[k].behind = front.clone();
+                self.windows[k].resumed(el, place);
+                // an image inside a compressed file opens by its label, as after a crash
+                if inside {
+                    self.windows[k].open_label(&e.label());
+                }
+                let id = self.windows[k].id;
+                self.windows[i].opened_behind.push(id);
+                crate::trace(&format!("opened behind: window {id}, {}", e.name()));
+            }
+        }
+        for i in 0..self.windows.len() {
+            if !std::mem::take(&mut self.windows[i].picker_left) {
+                continue;
+            }
+            let ids = std::mem::take(&mut self.windows[i].opened_behind);
+            if let Some(w) = ids.iter().rev().find_map(|id| self.windows.iter().position(|w| w.id == *id && !w.closed)) {
+                crate::trace(&format!("select image closed: switch to window {}", self.windows[w].id));
+                self.windows[w].switch_to();
+            }
+        }
     }
 
     /// One config for all windows: a change made in any window reaches the others.
@@ -429,6 +468,12 @@ impl ApplicationHandler<UserEvent> for Master {
             UserEvent::Typed => self.windows.iter_mut().for_each(|w| {
                 w.take_typed();
             }),
+            UserEvent::Tapped(view) => {
+                if let Some(w) = self.windows.iter_mut().find(|w| w.win().is_some_and(|w| crate::mac::is_view(&w, view))) {
+                    w.picker_middle();
+                }
+                self.picker_windows(el);
+            }
             UserEvent::Open(arg) => {
                 // Finder launches the app first and sends the file after: fill the blank
                 // first window instead of opening a second one beside it.
@@ -466,6 +511,7 @@ impl ApplicationHandler<UserEvent> for Master {
         // a pan in one window fades the Settings of whichever window has it open
         let panning = self.windows.iter().any(|w| w.panning());
         self.windows.iter_mut().for_each(|w| w.sync_settings_fade(panning));
+        self.picker_windows(el);
         self.sync_config();
         self.adopt_lists();
         self.reveal_all();

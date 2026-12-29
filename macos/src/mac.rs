@@ -3,6 +3,7 @@
 use std::{
     path::PathBuf,
     sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use objc2::{
@@ -930,6 +931,152 @@ pub fn order_front_quietly(w: &Window) {
     }
 }
 
+/// Show a window right behind another of ours; neither becomes key.
+pub fn order_behind(w: &Window, front: &Window) {
+    let (Some(view), Some(front)) = (ns_view(w), ns_view(front)) else { return };
+    unsafe {
+        let win: *mut AnyObject = msg_send![view, window];
+        let front: *mut AnyObject = msg_send![front, window];
+        if !win.is_null() && !front.is_null() {
+            let n: isize = msg_send![front, windowNumber];
+            // NSWindowBelow
+            let _: () = msg_send![win, orderWindow: -1isize, relativeTo: n];
+        }
+    }
+}
+
+/// `view` (UserEvent::Tapped) is this window's.
+pub fn is_view(w: &Window, view: usize) -> bool {
+    ns_view(w).is_some_and(|v| v as usize == view)
+}
+
+/// A three-finger tap: longest time from the first finger down to the last one up, and
+/// farthest a finger may travel, in points on the trackpad (72 to the inch; 12 is 4 mm).
+const TAP_MAX: Duration = Duration::from_millis(350);
+const TAP_TRAVEL: f64 = 12.0;
+
+/// Tells a three-finger tap from swipes, pinches and resting fingers.
+struct Taps {
+    began: Option<Instant>,
+    /// Each finger of this touch, and where it came down.
+    seen: Vec<(usize, f64, f64)>,
+    spoiled: bool,
+}
+
+impl Taps {
+    const fn new() -> Self {
+        Self { began: None, seen: Vec::new(), spoiled: false }
+    }
+
+    /// The fingers on the trackpad now (id, x, y). True when they just ended a tap.
+    fn step(&mut self, now: Instant, down: &[(usize, f64, f64)]) -> bool {
+        if down.is_empty() {
+            let tap = !self.spoiled && self.seen.len() == 3 && self.began.is_some_and(|t| now - t <= TAP_MAX);
+            *self = Self::new();
+            return tap;
+        }
+        self.began.get_or_insert(now);
+        for &(id, x, y) in down {
+            match self.seen.iter().find(|s| s.0 == id) {
+                Some(&(_, x0, y0)) => self.spoiled |= (x - x0).hypot(y - y0) > TAP_TRAVEL,
+                None => self.seen.push((id, x, y)),
+            }
+        }
+        false
+    }
+}
+
+/// The fingers of a trackpad event: id, and place in points on the trackpad.
+unsafe fn fingers(ev: *mut AnyObject) -> Vec<(usize, f64, f64)> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Pair(f64, f64);
+    unsafe impl objc2::Encode for Pair {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Size(f64, f64);
+    unsafe impl objc2::Encode for Size {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+    let mut down = Vec::new();
+    unsafe {
+        // NSTouchPhaseTouching: began, moved or stationary
+        let set: *mut AnyObject = msg_send![ev, touchesMatchingPhase: 7usize, inView: std::ptr::null_mut::<AnyObject>()];
+        let all: *mut AnyObject = if set.is_null() { std::ptr::null_mut() } else { msg_send![set, allObjects] };
+        let n: usize = if all.is_null() { 0 } else { msg_send![all, count] };
+        for i in 0..n {
+            let t: *mut AnyObject = msg_send![all, objectAtIndex: i];
+            let id: *mut AnyObject = msg_send![t, identity];
+            let id: usize = if id.is_null() { 0 } else { msg_send![id, hash] };
+            let (p, s): (Pair, Size) = (msg_send![t, normalizedPosition], msg_send![t, deviceSize]);
+            down.push((id, p.0 * s.0, p.1 * s.1));
+        }
+    }
+    down
+}
+
+/// macOS sends no middle click for a three-finger tap, so the window's view reads the
+/// trackpad's touches itself. With "Look up & data detectors" on a three-finger tap, macOS
+/// takes the tap and asks the view for a look-up instead; that counts as the tap too.
+pub fn watch_taps(w: &Window) {
+    static TAPS: Mutex<Taps> = Mutex::new(Taps::new());
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    type Touch = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+    fn tapped(view: *mut AnyObject, how: &str) {
+        // one tap can come both ways
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        crate::trace(&format!("three-finger tap ({how})"));
+        if let Some(Ok(p)) = PROXY.get().map(|p| p.lock()) {
+            let _ = p.send_event(UserEvent::Tapped(view as usize));
+        }
+    }
+    unsafe extern "C-unwind" fn touches(this: *mut AnyObject, _cmd: Sel, ev: *mut AnyObject) {
+        let down = unsafe { fingers(ev) };
+        if TAPS.lock().is_ok_and(|mut t| t.step(Instant::now(), &down)) {
+            tapped(this, "touches");
+        }
+    }
+    unsafe extern "C-unwind" fn cancelled(_this: *mut AnyObject, _cmd: Sel, _ev: *mut AnyObject) {
+        if let Ok(mut t) = TAPS.lock() {
+            *t = Taps::new();
+        }
+    }
+    unsafe extern "C-unwind" fn look_up(this: *mut AnyObject, _cmd: Sel, _ev: *mut AnyObject) {
+        // a force click asks for a look-up as well, with the button down
+        let buttons: usize = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
+        if buttons == 0 {
+            tapped(this, "look-up");
+        }
+    }
+    let Some(view) = ns_view(w) else { return };
+    static ADDED: OnceLock<()> = OnceLock::new();
+    ADDED.get_or_init(|| {
+        for (sel, f) in [
+            (sel!(touchesBeganWithEvent:), touches as Touch),
+            (sel!(touchesMovedWithEvent:), touches as Touch),
+            (sel!(touchesEndedWithEvent:), touches as Touch),
+            (sel!(touchesCancelledWithEvent:), cancelled as Touch),
+            (sel!(quickLookWithEvent:), look_up as Touch),
+        ] {
+            unsafe {
+                let cls = (*view).class() as *const AnyClass as *mut AnyClass;
+                let ok = ffi::class_addMethod(cls, sel, std::mem::transmute::<Touch, Imp>(f), c"v@:@".as_ptr());
+                crate::trace(&format!("trackpad: {sel} {}", if ok.as_bool() { "added" } else { "not added" }));
+            }
+        }
+    });
+    // NSTouchTypeMaskIndirect: a trackpad's touches
+    unsafe {
+        let _: () = msg_send![view, setAllowedTouchTypes: 2usize];
+    }
+}
+
 /// The event being handled is a move with no button held. macOS sends such a move only when
 /// every button is up; a drag, and the position that comes with a press or a release, have
 /// types of their own.
@@ -943,6 +1090,51 @@ pub fn plain_move() -> bool {
         let kind: usize = msg_send![ev, type];
         // NSEventTypeMouseMoved
         kind == 5
+    }
+}
+
+/// The keys and look-ups of `test_mouse`.
+fn test_key_or_look_up(win: isize, kind: usize, code: u16) {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return;
+        }
+        if kind == 33 {
+            let w: *mut AnyObject = msg_send![app, windowWithWindowNumber: win];
+            let v: *mut AnyObject = if w.is_null() { std::ptr::null_mut() } else { msg_send![w, contentView] };
+            if !v.is_null() {
+                let _: () = msg_send![v, performSelectorOnMainThread: sel!(quickLookWithEvent:), withObject: std::ptr::null_mut::<AnyObject>(), waitUntilDone: false];
+            }
+            return;
+        }
+        let text = NSString::from_str(match code { 36 => "\r", 53 => "\u{1b}", _ => "" });
+        let zero = NSRect::default().origin;
+        let e: *mut AnyObject = msg_send![class!(NSEvent), keyEventWithType: kind, location: zero, modifierFlags: 0usize, timestamp: 0.0f64, windowNumber: win, context: std::ptr::null_mut::<AnyObject>(), characters: &*text, charactersIgnoringModifiers: &*text, isARepeat: false, keyCode: code];
+        if !e.is_null() {
+            let _: () = msg_send![app, postEvent: e, atStart: false];
+        }
+    });
+}
+
+/// The same mouse event, as the middle button's.
+unsafe fn middle(e: *mut AnyObject) -> *mut AnyObject {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSetIntegerValueField(e: *mut std::ffi::c_void, field: u32, v: i64);
+    }
+    type Get = unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut std::ffi::c_void;
+    type Make = unsafe extern "C-unwind" fn(*const AnyClass, Sel, *mut std::ffi::c_void) -> *mut AnyObject;
+    extern "C" {
+        fn objc_msgSend();
+    }
+    unsafe {
+        let get: Get = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let make: Make = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let cg = get(e, sel!(CGEvent));
+        // kCGMouseEventButtonNumber
+        CGEventSetIntegerValueField(cg, 3, 2);
+        make(class!(NSEvent), sel!(eventWithCGEvent:), cg)
     }
 }
 
@@ -963,6 +1155,11 @@ pub fn test_mouse() {
         for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
             let v: Vec<f64> = l.split_whitespace().filter_map(|t| t.parse().ok()).collect();
             let [win, kind, x, y] = v[..] else { continue };
+            // 10, 11: a key (its code in place of x); 33: a look-up, as from a three-finger tap
+            if kind == 10.0 || kind == 11.0 || kind == 33.0 {
+                test_key_or_look_up(win as isize, kind as usize, x as u16);
+                continue;
+            }
             type Make = unsafe extern "C-unwind" fn(*const AnyClass, Sel, usize, Point, usize, f64, isize, *mut AnyObject, isize, isize, f32) -> *mut AnyObject;
             type Post = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, bool);
             extern "C" {
@@ -975,6 +1172,8 @@ pub fn test_mouse() {
                 let clicks = if kind == 5.0 { 0 } else { 1 };
                 let sel = sel!(mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:);
                 let e = make(class!(NSEvent), sel, kind as usize, Point { x, y }, 0, 0.0, win as isize, std::ptr::null_mut(), 0, clicks, down);
+                // 25, 26: the middle button, which an event made this way cannot name
+                let e = if (kind == 25.0 || kind == 26.0) && !e.is_null() { middle(e) } else { e };
                 let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
                 if !e.is_null() && !app.is_null() {
                     post(app, sel!(postEvent:atStart:), e, false);
@@ -982,4 +1181,90 @@ pub fn test_mouse() {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tap_tests {
+    use super::*;
+
+    /// Steps of (ms, fingers down); true if one of them ended a tap.
+    fn run(steps: &[(u64, &[(usize, f64, f64)])]) -> bool {
+        let (t0, mut t) = (Instant::now(), Taps::new());
+        steps.iter().fold(false, |hit, (ms, down)| t.step(t0 + Duration::from_millis(*ms), down) | hit)
+    }
+
+    const A: (usize, f64, f64) = (1, 100.0, 100.0);
+    const B: (usize, f64, f64) = (2, 150.0, 110.0);
+    const C: (usize, f64, f64) = (3, 200.0, 100.0);
+
+    #[test]
+    fn three_fingers_tap() {
+        assert!(run(&[(0, &[A, B, C]), (120, &[])]));
+        // fingers land and leave one by one, and roll a little
+        assert!(run(&[(0, &[A]), (20, &[A, B]), (40, &[A, B, C]), (90, &[(1, 104.0, 103.0), B, C]), (130, &[B, C]), (150, &[C]), (170, &[])]));
+    }
+
+    #[test]
+    fn other_touches_are_no_tap() {
+        assert!(!run(&[(0, &[A, B]), (100, &[])]), "two fingers");
+        assert!(!run(&[(0, &[A, B, C, (4, 250.0, 100.0)]), (100, &[])]), "four fingers");
+        assert!(!run(&[(0, &[A, B, C]), (600, &[])]), "three fingers resting");
+        assert!(!run(&[(0, &[A, B, C]), (60, &[(1, 140.0, 100.0), (2, 190.0, 110.0), (3, 240.0, 100.0)]), (120, &[])]), "a swipe");
+        assert!(!run(&[(0, &[A]), (900, &[A, B, C]), (1000, &[])]), "a resting finger joined by two");
+    }
+
+    #[test]
+    fn a_tap_after_another_touch() {
+        assert!(run(&[(0, &[A, B]), (400, &[]), (500, &[A, B, C]), (600, &[])]));
+    }
+
+    /// Objects that answer as NSEvent and NSTouch do: macOS gives no way to make real touches.
+    #[test]
+    fn reads_the_fingers_of_an_event() {
+        use objc2::runtime::ClassBuilder;
+        type P = objc2_foundation::NSPoint;
+        type S = objc2_foundation::NSSize;
+        unsafe extern "C-unwind" fn identity(this: *mut AnyObject, _: Sel) -> *mut AnyObject {
+            this
+        }
+        unsafe extern "C-unwind" fn at(_: *mut AnyObject, _: Sel) -> P {
+            P::new(0.25, 0.5)
+        }
+        unsafe extern "C-unwind" fn size(_: *mut AnyObject, _: Sel) -> S {
+            S::new(400.0, 200.0)
+        }
+        unsafe extern "C-unwind" fn matching(_: *mut AnyObject, _: Sel, phase: usize, _: *mut AnyObject) -> *mut AnyObject {
+            assert_eq!(phase, 7);
+            unsafe {
+                let set: *mut AnyObject = msg_send![class!(NSMutableSet), set];
+                for _ in 0..3 {
+                    let t: *mut AnyObject = msg_send![AnyClass::get(c"ArkTestTouch").unwrap(), new];
+                    let _: () = msg_send![set, addObject: t];
+                }
+                set
+            }
+        }
+        unsafe {
+            let mut t = ClassBuilder::new(c"ArkTestTouch", class!(NSObject)).unwrap();
+            t.add_method(sel!(identity), identity as unsafe extern "C-unwind" fn(_, _) -> _);
+            t.add_method(sel!(normalizedPosition), at as unsafe extern "C-unwind" fn(_, _) -> _);
+            t.add_method(sel!(deviceSize), size as unsafe extern "C-unwind" fn(_, _) -> _);
+            let fake = t.register();
+            let mut e = ClassBuilder::new(c"ArkTestTouches", class!(NSObject)).unwrap();
+            e.add_method(sel!(touchesMatchingPhase:inView:), matching as unsafe extern "C-unwind" fn(_, _, _, _) -> _);
+            let ev: *mut AnyObject = msg_send![e.register(), new];
+            let got = fingers(ev);
+            assert_eq!(got.len(), 3);
+            assert!(got.iter().all(|f| (f.1, f.2) == (100.0, 100.0)) && got[0].0 != got[1].0);
+            // the real NSTouch answers with the same types
+            #[link(name = "AppKit", kind = "framework")]
+            extern "C" {}
+            let real = AnyClass::get(c"NSTouch").unwrap();
+            for s in [sel!(identity), sel!(normalizedPosition), sel!(deviceSize)] {
+                let (a, b) = (real.instance_method(s).unwrap(), fake.instance_method(s).unwrap());
+                assert_eq!(a.return_type().to_str(), b.return_type().to_str(), "{s}");
+            }
+            assert!(AnyClass::get(c"NSEvent").unwrap().instance_method(sel!(touchesMatchingPhase:inView:)).is_some());
+        }
+    }
 }
