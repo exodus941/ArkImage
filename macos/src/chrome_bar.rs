@@ -97,7 +97,24 @@ const ROW_Y: f32 = 56.0;
 const PLATE: f32 = 32.0;
 const PLATE_R: f32 = 8.0;
 /// Bar corner radius.
-const BAR_RADIUS: f32 = 16.0;
+pub const BAR_RADIUS: f32 = 8.0;
+/// Tint of the bar over its glass: a dark, slightly green grey at 66%, the user's choice (the
+/// pills keep 0x101010 at GLASS_BAR_A).
+const BAR_TINT_RGB: u32 = 0x0C120C;
+const BAR_TINT: f32 = 0.66;
+
+/// The bar as a lens on the GPU (see `lens` in gpu.rs): the width of its curved edge and how
+/// far that bends the image, design px, and how far the colours part (a share of the bend).
+const LENS_EDGE: f32 = 16.0;
+const LENS_BEND: f32 = 32.0;
+const LENS_SPLIT: f32 = 0.25;
+
+/// The lens for a `w` x `h` window. Test hook: ARKIMAGE_BAR_LENS=0 leaves the frost alone.
+pub fn lens(w: f32, h: f32, sf: f32) -> Option<[f32; 8]> {
+    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("ARKIMAGE_BAR_LENS").as_deref() == Ok("0"));
+    let (x, y, bw, bh) = bar_rect(w, h, sf);
+    (!*OFF).then(|| [x, y, bw, bh, (BAR_RADIUS * sf).min(bh / 2.0), LENS_EDGE * sf, LENS_BEND * sf, LENS_SPLIT])
+}
 /// Icon size.
 pub const ICON_PX: f32 = 20.0;
 
@@ -116,7 +133,7 @@ pub(super) fn draw_bottom(c: &mut Canvas, mut t: Option<&mut Text>, s: &State, h
 
     // frosted glass: blur and a dark tint, no outline
     c.blur_rrect(bx, by, bw, bh, r, (GLASS_BLUR * sf).round() as usize, crate::render::BLUR_BAR);
-    c.fill_rrect(bx, by, bw, bh, r, 0x101010, GLASS_BAR_A as f32 / 255.0);
+    c.fill_rrect(bx, by, bw, bh, r, BAR_TINT_RGB, BAR_TINT);
     hits.push(Hit { x0: bx, y0: by, x1: bx + bw, y1: by + bh, id: "bar" });
 
     // slider across the bar

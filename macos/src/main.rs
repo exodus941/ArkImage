@@ -211,9 +211,15 @@ fn main() {
         }
         break None; // run on our own rather than not at all
     };
-    let event_loop = EventLoop::<app::UserEvent>::with_user_event()
-        .build()
-        .expect("create event loop");
+    let mut builder = EventLoop::<app::UserEvent>::with_user_event();
+    // test hook: ARKIMAGE_TEST_NO_FOCUS makes an app that macOS never activates, so a test
+    // beside the user's work cannot take their typing (on 2026-12-30 it did)
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("ARKIMAGE_TEST_NO_FOCUS").is_some() {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder.with_activation_policy(ActivationPolicy::Prohibited).with_activate_ignoring_other_apps(false);
+    }
+    let event_loop = builder.build().expect("create event loop");
     let proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
     mac::hook_open_files(proxy.clone());

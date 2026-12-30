@@ -3244,6 +3244,7 @@ impl App {
             bg_alpha,
             checker: self.cfg.transparent_grid,
             radii: [crate::chrome::GLASS_BLUR * sf, crate::ui::CARD_BLUR * sf / 3.0, 12.0 * sf],
+            lens: crate::chrome::bar_lens(w as f32, h as f32, sf),
             slide_old: self.gpu_slide,
             motion: if self.gpu_slide.is_some() { self.gpu_motion } else { 0.0 },
             settle: self.gpu_settle,
